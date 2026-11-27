@@ -442,6 +442,7 @@ final class GML_Resource_Approval {
                 throw new RuntimeException( 'cache_invalidation_failed' );
             }
             if ( false === self::transaction_command( 'COMMIT' ) ) throw new RuntimeException( 'commit_failed' );
+            GML_Page_Cache::after_commit();
         } catch ( Throwable $error ) {
             self::transaction_command( 'ROLLBACK', false );
             if ( $error->getMessage() === 'snapshot_conflict' ) {

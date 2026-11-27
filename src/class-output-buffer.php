@@ -23,11 +23,13 @@ class GML_Translation_Output_Buffer {
     protected $source_lang = '';
     protected $target_lang = '';
     protected $buffer_level = 0;
+    private $cache_proof = null;
 
     /** @var array<string, array<string, true>> Request-local upstream translations by language and text hash. */
     private static $pretranslated_texts = [];
 
-    public function __construct() {
+    public function __construct( $register_hooks = true ) {
+        if ( ! $register_hooks ) return;
         add_action( 'template_redirect', [ $this, 'start_buffer' ], 1 );
         add_action( 'shutdown',          [ $this, 'end_buffer'   ], 999 );
     }
@@ -44,9 +46,15 @@ class GML_Translation_Output_Buffer {
             $this->source_lang = GML_Language_Utils::normalize_code( $this->source_lang ) ?: 'en';
         }
         $this->target_lang = $this->detect_target_language();
+        $this->cache_proof = apply_filters( 'gml_resource_cache_render_start', null, $this->target_lang );
 
         // Nothing to do if we're already on the source language
         if ( $this->target_lang === $this->source_lang ) {
+            if ( $this->cache_proof !== null ) {
+                $this->enabled = true;
+                ob_start( [ $this, 'process_source_buffer' ] );
+                $this->buffer_level = ob_get_level();
+            }
             return;
         }
 
@@ -89,6 +97,10 @@ class GML_Translation_Output_Buffer {
     }
 
     // ── Buffer callback ───────────────────────────────────────────────────────
+
+    public function process_source_buffer( $html ) {
+        return $this->is_html( $html ) ? apply_filters( 'gml_resource_cache_rendered_html', $html, $this->cache_proof ) : $html;
+    }
 
     public function process_buffer( $html ) {
             if ( ! $this->is_html( $html ) ) {
@@ -200,11 +212,13 @@ class GML_Translation_Output_Buffer {
                 }
 
                 // ── Store in page-level cache ────────────────────────────────
+                $result = apply_filters( 'gml_resource_cache_rendered_html', $result, $this->cache_proof );
                 // Cache the translated HTML for non-logged-in visitors.
                 // Incomplete pages may be cached, but they carry noindex and no
                 // hreflang. A generation bump invalidates them whenever content
                 // or translation state changes, including Redis-backed caches.
-                if ( $use_page_cache && $page_cache_key && $this->html_is_cache_safe( $result ) ) {
+                if ( $use_page_cache && $page_cache_key && $this->html_is_cache_safe( $result )
+                    && apply_filters( 'gml_resource_cache_can_store', true ) ) {
                     set_transient( $page_cache_key, $result, HOUR_IN_SECONDS );
                 }
 
@@ -747,6 +761,11 @@ class GML_Translation_Output_Buffer {
      * Map complete HTML tags without treating a quoted > as a tag boundary.
      * Raw script/style/SVG blocks and comments remain byte-for-byte unchanged.
      */
+    public static function map_markup_tags( $html, callable $callback ) {
+        $mapper = new self( false );
+        return $mapper->map_html_tags( $html, $callback );
+    }
+
     protected function map_html_tags( $html, callable $callback, callable $jsonld_callback = null ) {
         $html     = (string) $html;
         $length   = strlen( $html );

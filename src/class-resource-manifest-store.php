@@ -66,7 +66,7 @@ final class GML_Resource_Manifest_Store {
                 'discovery_state' => 'complete', 'updated_at' => $now, 'discovered_at' => $now,
                 'redirect_destination' => null, 'redirect_chain' => null,
             ], [ 'id' => (int) $manifest->id ] );
-            if ( false === $saved || false === $wpdb->query( 'COMMIT' ) ) {
+            if ( false === $saved || false === GML_Page_Cache::commit() ) {
                 $wpdb->query( 'ROLLBACK' );
                 return new WP_Error( 'gml_manifest_write', 'Resource manifest could not be refreshed.' );
             }
@@ -117,7 +117,7 @@ final class GML_Resource_Manifest_Store {
                 }
             }
             if (!GML_Page_Cache::remember_cluster($resource_id, $resource) || !GML_Page_Cache::invalidate_resources([$resource_id])) throw new RuntimeException('cluster_cache_failed');
-            if ( false === $wpdb->query( 'COMMIT' ) ) throw new RuntimeException( 'manifest_commit_failed' );
+            if ( false === GML_Page_Cache::commit() ) throw new RuntimeException( 'manifest_commit_failed' );
         } catch ( Throwable $error ) {
             $wpdb->query( 'ROLLBACK' );
             self::record_state( $resource, 'render_error', [], $expected, $scanned_global, $written_snapshot );
@@ -208,7 +208,7 @@ final class GML_Resource_Manifest_Store {
             }
             $resource_id = $existing ? (int)$existing->id : (int)$wpdb->insert_id;
             if (false === $saved || !GML_Page_Cache::remember_cluster($resource_id, $resource) || !GML_Page_Cache::invalidate_resources([$resource_id])) throw new RuntimeException('state_write_failed');
-            if (false === $wpdb->query('COMMIT')) throw new RuntimeException('state_commit_failed');
+            if (false === GML_Page_Cache::commit()) throw new RuntimeException('state_commit_failed');
         } catch (Throwable $error) {
             $wpdb->query('ROLLBACK');
             return false;
@@ -246,7 +246,7 @@ final class GML_Resource_Manifest_Store {
             'global_generation'=>GML_Resource_Manifest_Manager::global_generation(),
             'redirect_destination'=>null, 'redirect_chain'=>null,
         ], ['id'=>(int)$row->id]);
-        if (false === $saved || !GML_Page_Cache::invalidate_resources([(int)$row->id]) || false === $wpdb->query('COMMIT')) {
+        if (false === $saved || !GML_Page_Cache::invalidate_resources([(int)$row->id]) || false === GML_Page_Cache::commit()) {
             $wpdb->query('ROLLBACK');
             return false;
         }
@@ -267,7 +267,7 @@ final class GML_Resource_Manifest_Store {
             'discovery_state' => 'stale', 'updated_at' => current_time( 'mysql' ),
         ], [ 'id' => (int) $existing->id ] );
         $saved = $saved && GML_Page_Cache::remember_cluster((int)$existing->id, $resource)
-            && GML_Page_Cache::invalidate_resources([(int)$existing->id]) && false !== $wpdb->query('COMMIT');
+            && GML_Page_Cache::invalidate_resources([(int)$existing->id]) && false !== GML_Page_Cache::commit();
         if (!$saved) $wpdb->query('ROLLBACK');
         if ( $saved ) self::clear_language_readiness();
         return $saved;
@@ -283,7 +283,7 @@ final class GML_Resource_Manifest_Store {
         $resource = GML_Resource_Identity::resolve($key);
         $saved = (!$resource || GML_Page_Cache::remember_cluster((int)$existing->id, $resource))
             && false !== $wpdb->update( self::manifest_table(), $data, [ 'resource_key' => substr( $key, 0, 191 ) ] )
-            && GML_Page_Cache::invalidate_resources([(int)$existing->id]) && false !== $wpdb->query('COMMIT');
+            && GML_Page_Cache::invalidate_resources([(int)$existing->id]) && false !== GML_Page_Cache::commit();
         if (!$saved) $wpdb->query('ROLLBACK');
         if ( $saved ) self::clear_language_readiness();
         return $saved;

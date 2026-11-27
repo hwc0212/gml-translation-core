@@ -172,6 +172,9 @@ run_scenario php "$ROOT/page-workflow.php"
 php "$ROOT/../test-page-readiness-policy.php"
 expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/page-scheduling-cache.php"
+run_scenario php "$ROOT/inventory-cache-effects.php"
+run_scenario php "$ROOT/cache-worker-verification.php"
+expected_scenarios=$((expected_scenarios + 2))
 expected_scenarios=$((expected_scenarios + 2))
 run_scenario php "$ROOT/worker-continuation.php"
 run_scenario php "$ROOT/worker-recovery.php"

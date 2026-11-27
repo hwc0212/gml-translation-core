@@ -186,7 +186,7 @@ final class GML_Resource_Readiness {
                     }
                     if ( false === $wpdb->replace( $readiness, $data ) ) throw new RuntimeException('readiness_save_failed');
                     if ( $changed && ! GML_Page_Cache::invalidate_resources( [ (int) $manifest->id ] ) ) throw new RuntimeException('cluster_invalidation_failed');
-                    if ( false === $wpdb->query('COMMIT') ) throw new RuntimeException('readiness_commit_failed');
+                    if ( false === GML_Page_Cache::commit() ) throw new RuntimeException('readiness_commit_failed');
                     $written++;
                 } catch ( Throwable $error ) {
                     $wpdb->query('ROLLBACK');
@@ -317,7 +317,7 @@ final class GML_Resource_Readiness {
             if ( $normalized && ( ! GML_Page_Cache::invalidate_translation_clusters( array_values( array_unique( array_column( $normalized, 'source_hash' ) ) ) ) || ! GML_Page_Cache::force_invalidate() ) ) {
                 throw new RuntimeException( 'cluster_invalidation_failed' );
             }
-            if ( false === $wpdb->query( 'COMMIT' ) ) throw new RuntimeException( 'translation_commit_failed' );
+            if ( false === GML_Page_Cache::commit() ) throw new RuntimeException( 'translation_commit_failed' );
         } catch ( Throwable $error ) {
             $wpdb->query( 'ROLLBACK' );
             return false;
@@ -493,7 +493,7 @@ final class GML_Resource_Readiness {
             if ( false === $wpdb->query( 'START TRANSACTION' ) ) break;
             if ( false === $wpdb->query( $sql )
                 || ! GML_Page_Cache::invalidate_resources( array_column( $chunk, 'resource_id' ) )
-                || false === $wpdb->query( 'COMMIT' ) ) {
+                || false === GML_Page_Cache::commit() ) {
                 $wpdb->query( 'ROLLBACK' );
                 break;
             }

@@ -21,8 +21,8 @@ gml_db_assert(get_option('gml_resource_cache_worker_status')['state']==='adapter
 $fail=true;$calls=[];$adapter=static function($url)use(&$fail,&$calls){$calls[]=$url;if($fail)throw new RuntimeException('Synthetic adapter failure');return true;};
 $filter=static function()use($adapter){return ['isolated'=>$adapter];};add_filter('gml_resource_cluster_cache_adapters',$filter);
 GML_Resource_Cache_Worker::run();
-gml_db_assert(count($calls)===1 && count(GML_Page_Cache::pending_clusters())===1 && get_option('gml_resource_cache_worker_status')['state']==='retry_pending','adapter exception retains token and schedules existing cache continuation');
-$fail=false;$calls=[];GML_Resource_Cache_Worker::run();
+gml_db_assert(count($calls)===1 && count(GML_Page_Cache::pending_clusters())===1 && get_option('gml_resource_cache_worker_status')['state']==='pending','adapter exception retains token and schedules existing cache continuation');
+$fail=false;$calls=[];GML_Resource_Cache_Worker::retry((int)$m->id);GML_Resource_Cache_Worker::run();
 gml_db_assert($calls===$expected && GML_Page_Cache::pending_clusters()===[],'successful adapter receives exact historical/current URLs before acknowledgement');
 gml_db_assert($GLOBALS['gml_test_http_calls']===0,'mock adapter sends no cache or model network request');
 echo "OK inventory cache effects\n";

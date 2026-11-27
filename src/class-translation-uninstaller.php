@@ -37,6 +37,7 @@ final class GML_Translation_Uninstaller {
         'gml_resource_readiness_reverse',
         'gml_resource_readiness_rebuild',
         'gml_resource_cache_consume',
+        'gml_resource_cache_continue',
         'gml_page_demand_cleanup',
     ];
 

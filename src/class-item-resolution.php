@@ -63,7 +63,7 @@ final class GML_Item_Resolution {
             $versions=GML_Resource_Approval::version_table();
             if($wpdb->query($wpdb->prepare("INSERT INTO $versions (resource_id,target_lang,generation,updated_at) VALUES (%d,%s,2,%s) ON DUPLICATE KEY UPDATE generation=generation+1,updated_at=VALUES(updated_at)",$resource_id,$q['target_lang'],$now))===false) throw new RuntimeException('write_failed');
             if(!GML_Page_Cache::invalidate_resources([(int)$resource_id])) throw new RuntimeException('cache_failed');
-            if($wpdb->query('COMMIT')===false) throw new RuntimeException('commit_failed');
+            if(GML_Page_Cache::commit()===false) throw new RuntimeException('commit_failed');
             return true;
         } catch(Throwable $error) {
             $wpdb->query('ROLLBACK');

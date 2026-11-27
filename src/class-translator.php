@@ -72,7 +72,8 @@ class GML_Translation_Translator {
             }
         }
 
-        if ( $uncached && $this->ai_translation_available()
+        if ( $uncached && ( $discovery || apply_filters( 'gml_translation_frontend_enqueue', true ) )
+            && $this->ai_translation_available()
             && ( ! get_option( 'gml_translation_paused', false ) || $discovery )
             && ! is_array( get_option( 'gml_translation_circuit_breaker', false ) ) ) {
             $enqueued = $this->enqueue_missing( $uncached, $source_lang, $target_lang );

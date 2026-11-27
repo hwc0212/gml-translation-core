@@ -1,5 +1,19 @@
 # GML Translation Core
 
+## 0.9.26 Exact-URL cache request and verification (local candidate, 2026-11-27)
+
+- Keep the resource outbox as the sole work authority. Render epochs and per-resource cursors are derived options, with no new table or AI queue.
+- Wake the existing consumer after successful commit; never send network requests in a mutation transaction. The hourly recovery remains. Explicit inventory-only refresh suppresses new wakeups as before.
+- Consume at most 20 adapter attempts and about 45 seconds per run under the existing 180-second lease. Rotate resources fairly; keep token-bound progress, bounded error codes and exponential retry up to one hour. After six failures, automatic attempts stop; explicit cache-only retry or a new token rearms the durable work.
+- Existing boolean adapters remain supported: true means adapter_confirmed, not a proof of anonymous/private/CDN freshness.
+- An extended adapter receives (url, cluster, previous_state) and returns requested (requested_at, next_due), verified (verified_at, scope), or error. Requested never acknowledges an outbox. Every configured provider and URL must finish before exact-token acknowledgement.
+- Register the consuming product's adapters before its Cron early return. The product owns supported-provider detection and transport. Never treat a LiteSpeed action, boolean, HTTP 200, or purge notification alone as proof.
+- Optional render filters capture the version before rendering and seal the fresh HTML before its transient write. Hits retain the original proof. Failed or changed render fences cannot be stored in the inner HTML cache. Verification checks signature, current resource/config/related-URL epochs, language, title, description, robots, canonical and visible body digest. Unknown/mutated output stays pending.
+- The standalone product currently supplies a public LiteSpeed adapter. Signed dispatch and ordinary anonymous verification are separate HTTP cycles. Private variants and all CDN edges are outside this verification scope.
+- Public-probe hosts may disable only the frontend's optional enqueue side effect through gml_translation_frontend_enqueue. Stored lookup, discovery, routing, SEO gates and cache rules stay unchanged. The standalone probe uses a standard identifying User-Agent, no internal crawl/cache-bypass header. Ordinary visitors retain existing enqueue behavior.
+- Hosts can extend the same resource URL plan with known owned index endpoints through gml_resource_cluster_extra_urls. Existing origin, token, lease and URL-count guards remain mandatory. This does not grant ownership of third-party SEO caches.
+- Shared Core source changes do not upgrade another product's vendored copy. No index-policy, source-fingerprint, TM-content or global-cache-flush change.
+
 ## 0.9.25 Explicit single-resource inventory refresh (2026-11-26)
 
 - Add snapshot-bound inventory refresh using the existing renderer, manifest transaction and configured-language readiness calculations. Empty-target discovery still never calls the translation discover branch.

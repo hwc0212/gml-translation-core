@@ -19,7 +19,9 @@ final class GML_Resource_Manifest_Discovery {
     /** Explicit single-resource maintenance: no translation work or new recovery hints. */
     public function refresh_inventory( $subject, array $expected, $source_revision ) {
         $written_snapshot = [];
-        return $this->discover_resource( $subject, '', $written_snapshot, [ $expected, $source_revision ] );
+        return GML_Page_Cache::without_wakeup( function() use ( $subject, $expected, $source_revision, &$written_snapshot ) {
+            return $this->discover_resource( $subject, '', $written_snapshot, [ $expected, $source_revision ] );
+        } );
     }
 
     private function discover_resource( $subject, $queue_language, &$written_snapshot, ?array $inventory_request = null ) {
