@@ -11,7 +11,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class GML_Installer {
 
-    const DB_VERSION = '3.6.0';
+    const DB_VERSION = '3.7.0';
     const ERROR_OPTION = 'gml_translation_db_error';
 
     public static function register_hooks() {
@@ -52,6 +52,7 @@ class GML_Installer {
             return new WP_Error( 'gml_install_busy', 'Translation database setup is already running or unavailable.' );
         }
         $old_timeout = null;
+        $previous_version = get_option( 'gml_db_version', '0' );
         try {
             $old_timeout = (int) $wpdb->get_var( 'SELECT @@SESSION.lock_wait_timeout' );
             self::execute( 'SET SESSION lock_wait_timeout = 2' );
@@ -61,6 +62,7 @@ class GML_Installer {
             self::ensure_column( $wpdb->prefix . 'gml_resource_manifests', 'redirect_chain', 'TEXT NULL' );
             self::ensure_resource_readiness_index();
             self::ensure_resource_manifest_url_index();
+            self::ensure_column( $wpdb->prefix . 'gml_resource_strings', 'source_text', 'MEDIUMTEXT NULL' );
             self::set_default_options();
             self::disable_large_option_autoload();
             self::create_cache_directory();
@@ -69,7 +71,8 @@ class GML_Installer {
             if ( get_option( 'gml_db_version' ) !== self::DB_VERSION ) {
                 throw new RuntimeException( 'version_write_failed' );
             }
-            if ( class_exists( 'GML_Resource_Readiness' ) ) GML_Resource_Readiness::schedule_rebuild();
+            // Nullable source metadata alone must not rebuild every resource.
+            if ( version_compare( $previous_version, '3.6.0', '<' ) && class_exists( 'GML_Resource_Readiness' ) ) GML_Resource_Readiness::schedule_rebuild();
             delete_option( self::ERROR_OPTION );
             return true;
         } catch ( Throwable $error ) {
@@ -210,6 +213,7 @@ class GML_Installer {
             resource_id BIGINT UNSIGNED NOT NULL,
             manifest_generation BIGINT UNSIGNED NOT NULL,
             source_hash CHAR(32) NOT NULL,
+            source_text MEDIUMTEXT NULL,
             context_type VARCHAR(20) NOT NULL DEFAULT 'text',
             context_key VARCHAR(191) NOT NULL DEFAULT '',
             critical TINYINT(1) UNSIGNED NOT NULL DEFAULT 0,

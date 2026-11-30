@@ -74,7 +74,8 @@ final class GML_Page_Readiness_Policy {
             $kept="(k.id IS NOT NULL AND (i.id IS NULL OR i.status IN ('auto','manual')))";
             $translated="(i.status IN ('auto','manual') AND NOT $kept)";
             $resolved="(i.status IN ('auto','manual') OR $kept)";
-            $bytes="COALESCE(LENGTH(i.source_text),LENGTH(q.source_text),k.source_bytes,0)";
+            $trusted_source = GML_Resource_Manifest_Store::source_text_sql();
+            $bytes="COALESCE(OCTET_LENGTH($trusted_source),k.source_bytes,0)";
             $rows = $wpdb->get_results( $wpdb->prepare(
                 "SELECT p.resource_id,p.lang,
                     SUM($bytes) AS source_bytes,

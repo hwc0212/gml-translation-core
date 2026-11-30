@@ -1,5 +1,15 @@
 # GML Translation Core
 
+## 0.9.27 Inventory source preservation (local candidate, 2026-11-30)
+
+Retain verified parser source in a nullable MEDIUMTEXT column on the existing resource-string relation. Existing hashes, content fingerprints, generation rules, Translation Memory and queue ownership remain unchanged. Exact repeated scans may fill missing metadata without revoking content approval; a real metadata change still records the existing resource cache outbox and internal namespace invalidation.
+
+Schema 3.7.0 adds the nullable column only. Upgrading a 3.6 site neither backfills all resources nor schedules a global readiness rebuild. Old rows use hash-verified existing source where available; only an explicit authoritative refresh fills the selected resource. Review, byte coverage and queue-independent inventory diagnostics share the trusted source expression. Existing current Keep-source decision length fallback is preserved; no new decision can be manufactured from an unknown hash.
+
+A focused inventory manual entry reuses the existing missing-only TM mutation and its transaction guards. It shows shared-resource scope, refuses stale source/manifest/TM snapshots and never replaces any existing TM status. It creates neither placeholder translations nor AI jobs. Missing original text remains unavailable; it cannot be reconstructed from a hash.
+
+Rollback hosts ignore the nullable source field and may again lack review text or partial-page byte coverage for manifest-only assets. Do not drop the column or restore a whole database to roll back code. Manifest commit and per-language readiness writes retain their existing separate transaction boundary; partial failures remain fail-closed.
+
 ## 0.9.26 Exact-URL cache request and verification (local candidate, 2026-11-27)
 
 - Keep the resource outbox as the sole work authority. Render epochs and per-resource cursors are derived options, with no new table or AI queue.

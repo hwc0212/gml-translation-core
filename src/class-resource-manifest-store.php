@@ -13,19 +13,95 @@ final class GML_Resource_Manifest_Store {
         return version_compare( get_option( 'gml_db_version', '0' ), '3.4.0', '>=' );
     }
 
+    public static function source_metadata_ready() {
+        return version_compare( get_option( 'gml_db_version', '0' ), '3.7.0', '>=' );
+    }
+
+    /** Trusted source shared by coverage, review and manual inventory actions.
+     * Aliases are internal identifiers. Empty/corrupt legacy rows never supply
+     * a length; a missing value remains NULL, not an invented zero-length item.
+     */
+    public static function source_text_sql( $relation = 's', $index = 'i', $queue = 'q' ) {
+        foreach ( [ $relation, $index, $queue ] as $alias ) if ( ! preg_match( '/^[a-z][a-z0-9_]*$/i', $alias ) ) return 'NULL';
+        $columns = self::source_metadata_ready() ? [ "$relation.source_text" ] : [];
+        $columns[] = "$index.source_text";
+        $columns[] = "$queue.source_text";
+        $values = [];
+        foreach ( $columns as $column ) $values[] = "CASE WHEN OCTET_LENGTH($column)>0 AND MD5($column)=$relation.source_hash THEN $column ELSE NULL END";
+        return 'COALESCE(' . implode( ',', $values ) . ')';
+    }
+
+    /** Read-only current inventory diagnostics, separate from translation jobs. */
+    public static function inventory_gaps( $language = '', $resource_id = 0, $page = 1 ) {
+        global $wpdb;
+        $languages = GML_Resource_Approval::get_reviewable_languages();
+        if ( $language !== '' ) $languages = in_array( $language, $languages, true ) ? [ $language ] : [];
+        $languages = array_slice( $languages, 0, 100 );
+        $empty = [ 'rows' => [], 'total' => 0, 'pages' => 0 ];
+        if ( ! $resource_id || ! $languages || ! self::tables_ready() ) return $empty;
+        $source = GML_Language_Utils::normalize_code( get_option( 'gml_source_lang', 'en' ) );
+        if ( $source === '' ) return $empty;
+        $plan = []; $args = [];
+        foreach ( $languages as $lang ) { $plan[] = 'SELECT %s AS lang,%s AS source_lang'; array_push( $args, $lang, $source ); }
+        $plan = $wpdb->prepare( implode( ' UNION ALL ', $plan ), $args );
+        $m = self::manifest_table(); $s = self::relation_table();
+        $text = self::source_text_sql();
+        $keep = GML_Item_Resolution::available() ? GML_Item_Resolution::join_sql( 'm', 's', 'p.lang', 'p.source_lang' ) : ' LEFT JOIN (SELECT NULL AS id) k ON 1=0 ';
+        $where = $wpdb->prepare( "m.discovery_state='complete' AND m.global_generation=%d", GML_Resource_Manifest_Manager::global_generation() );
+        if ( $resource_id ) $where .= $wpdb->prepare( ' AND m.id=%d', $resource_id );
+        $base = $wpdb->prepare( "FROM $m m INNER JOIN $s s ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
+            CROSS JOIN ($plan) p
+            LEFT JOIN {$wpdb->prefix}gml_index i ON i.source_hash=s.source_hash AND i.source_lang=%s AND i.target_lang=p.lang
+            LEFT JOIN {$wpdb->prefix}gml_queue q ON q.id=(SELECT MAX(q2.id) FROM {$wpdb->prefix}gml_queue q2 WHERE q2.source_hash=s.source_hash AND q2.source_lang=%s AND q2.target_lang=p.lang AND q2.context_type=s.context_type)
+            $keep WHERE $where AND (($text) IS NULL OR ((i.id IS NULL OR i.status NOT IN ('auto','manual')) AND (k.id IS NULL OR i.status NOT IN ('auto','manual'))))", $source, $source );
+        $total = (int) $wpdb->get_var( "SELECT COUNT(*) $base" );
+        if ( $wpdb->last_error !== '' ) return $empty + [ 'error' => 'inventory_read_failed' ];
+        $rows = $wpdb->get_results( $wpdb->prepare( "SELECT m.id AS resource_id,m.resource_key,p.lang AS target_lang,s.source_hash,s.context_type,s.critical,
+            $text AS source_text,i.status AS translation_status,q.id AS queue_id,q.status AS queue_status $base
+            ORDER BY m.id DESC,p.lang,s.id LIMIT 20 OFFSET %d", ( max( 1, (int) $page ) - 1 ) * 20 ) );
+        if ( $wpdb->last_error !== '' ) return $empty + [ 'error' => 'inventory_read_failed' ];
+        return [ 'rows' => (array) $rows, 'total' => $total, 'pages' => (int) ceil( $total / 20 ) ];
+    }
+
+    /** Metadata-only repair under the already locked manifest snapshot. */
+    private static function retain_sources( $id, $generation, array $sources ) {
+        global $wpdb;
+        $changed = 0;
+        foreach ( array_chunk( $sources, 250, true ) as $chunk ) {
+            $plan = []; $args = [];
+            foreach ( $chunk as $hash => $text ) {
+                $plan[] = 'SELECT %s AS hash,%s AS text';
+                array_push( $args, $hash, $text );
+            }
+            $sql = $wpdb->prepare( 'UPDATE ' . self::relation_table() . ' s INNER JOIN (' . implode( ' UNION ALL ', $plan ) .
+                ') n ON n.hash=s.source_hash SET s.source_text=n.text WHERE s.resource_id=%d AND s.manifest_generation=%d AND (s.source_text IS NULL OR BINARY s.source_text<>BINARY n.text)',
+                array_merge( $args, [ (int) $id, (int) $generation ] ) );
+            $written = $wpdb->query( $sql );
+            if ( $written === false ) return false;
+            $changed += $written;
+        }
+        return $changed;
+    }
+
     /** Optional output identifies this attempt even when a write rolls back. */
     public static function save_complete( GML_Resource_Identity $resource, array $nodes, ?array $expected = null, $scanned_global = null, &$written_snapshot = null, $schedule_recovery = true ) {
         global $wpdb;
         $written_snapshot = $expected ?? [];
         if ( ! self::tables_ready() ) return new WP_Error( 'gml_manifest_schema', 'Resource manifest schema is unavailable.' );
+        if ( ! self::source_metadata_ready() ) return new WP_Error( 'gml_manifest_source_schema', 'Open the plugin administration page to finish the source metadata schema upgrade first.' );
         if ( ! $resource->is_eligible() ) return self::record_state( $resource, 'excluded', [], null, null, $written_snapshot );
 
         $strings = [];
+        $sources = [];
         foreach ( $nodes as $node ) {
             $text = isset( $node['text'] ) ? trim( (string) $node['text'] ) : '';
             $hash = isset( $node['hash'] ) && preg_match( '/^[a-f0-9]{32}$/i', (string) $node['hash'] )
                 ? strtolower( (string) $node['hash'] ) : md5( $text );
             if ( $text === '' ) continue;
+            if ( ! hash_equals( md5( $text ), $hash ) || ( isset( $sources[$hash] ) && $sources[$hash] !== $text ) ) {
+                return new WP_Error( 'gml_manifest_source_hash', 'Rendered source text did not match its source hash. No inventory was saved.' );
+            }
+            $sources[$hash] = $text;
             $context = sanitize_key( $node['context_type'] ?? 'text' ) ?: 'text';
             $critical = in_array( $context, [ 'seo_title', 'seo_meta' ], true );
             $critical = (bool) apply_filters( 'gml_resource_manifest_critical', $critical, $context, $node, $resource );
@@ -62,6 +138,11 @@ final class GML_Resource_Manifest_Store {
             && (int) $manifest->required_count === count( $strings )
             && (int) $manifest->critical_count === count( array_filter( $strings, static function( $row ) { return ! empty( $row['critical'] ); } ) );
         if ( $unchanged ) {
+            $metadata = self::retain_sources( (int) $manifest->id, (int) $manifest->manifest_generation, $sources );
+            if ( $metadata === false || ( $metadata > 0 && ( ! GML_Page_Cache::remember_cluster( $manifest->id, $resource ) || ! GML_Page_Cache::invalidate_resources( [ (int) $manifest->id ] ) ) ) ) {
+                $wpdb->query( 'ROLLBACK' );
+                return new WP_Error( 'gml_manifest_write', 'Source metadata could not be retained. The previous inventory was kept.' );
+            }
             $saved = $wpdb->update( $manifests, [
                 'discovery_state' => 'complete', 'updated_at' => $now, 'discovered_at' => $now,
                 'redirect_destination' => null, 'redirect_chain' => null,
@@ -105,12 +186,12 @@ final class GML_Resource_Manifest_Store {
                 $values = [];
                 $args = [];
                 foreach ( $chunk as $hash => $row ) {
-                    $values[] = '(%d,%d,%s,%s,%s,%d,%s)';
-                    array_push( $args, $resource_id, $generation, $hash, $row['context_type'], $row['context_key'], $row['critical'], $now );
+                    $values[] = '(%d,%d,%s,%s,%s,%s,%d,%s)';
+                    array_push( $args, $resource_id, $generation, $hash, $sources[$hash], $row['context_type'], $row['context_key'], $row['critical'], $now );
                 }
                 if ( $values ) {
                     $sql = $wpdb->prepare(
-                        "INSERT INTO $relations (resource_id,manifest_generation,source_hash,context_type,context_key,critical,created_at) VALUES " . implode( ',', $values ),
+                        "INSERT INTO $relations (resource_id,manifest_generation,source_hash,source_text,context_type,context_key,critical,created_at) VALUES " . implode( ',', $values ),
                         $args
                     );
                     if ( false === $wpdb->query( $sql ) ) throw new RuntimeException( 'relation_write_failed' );
