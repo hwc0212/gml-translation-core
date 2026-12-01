@@ -1,5 +1,13 @@
 # GML Translation Core
 
+## 0.9.28 Inventory integrity diagnostics (local candidate, 2026-12-01)
+
+Extend the existing read-only manifest lookup with explicit paged global scopes for unavailable source and verified-but-unqueued references. One aggregate query classifies unique source/target assets separately from per-resource references, Keep-source decisions and queue history. Hash-verified source fallback is unchanged. These helpers create no work, do not repair legacy NULL rows, and are called only by administrator views.
+
+Expose diagnostic subreasons for unavailable originals, unavailable byte lengths and non-current inventory independently of the existing publication reason. Reuse the existing resource indexability result for the source-policy display. No gate, fingerprint, schema, queue, provider, cache consumer or retry policy changes. The 3.7 metadata upgrade remains additive and does not backfill old resources.
+
+Synthetic taxonomy regression covers 36 resources and three languages, single-resource isolation, all-resource pagination, noindex preservation, shared/manual assets, Keep-source/held/history distinctions, unavailable originals and explicit failures. This is isolated acceptance, not production diagnosis or a repair of any website record.
+
 ## 0.9.27 Inventory source preservation (local candidate, 2026-11-30)
 
 Retain verified parser source in a nullable MEDIUMTEXT column on the existing resource-string relation. Existing hashes, content fingerprints, generation rules, Translation Memory and queue ownership remain unchanged. Exact repeated scans may fill missing metadata without revoking content approval; a real metadata change still records the existing resource cache outbox and internal namespace invalidation.

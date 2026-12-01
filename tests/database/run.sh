@@ -182,6 +182,8 @@ run_scenario php "$ROOT/worker-continuation.php"
 run_scenario php "$ROOT/worker-recovery.php"
 expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/item-resolution.php"
+run_scenario php "$ROOT/inventory-integrity.php"
+expected_scenarios=$((expected_scenarios + 1))
 if [ -f "$GML_TEST_PRODUCT_DIR/tests/database/uninstall.php" ]; then
     expected_scenarios=$((expected_scenarios + 1))
     run_scenario php "$GML_TEST_PRODUCT_DIR/tests/database/uninstall.php"

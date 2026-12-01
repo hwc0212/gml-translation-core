@@ -31,36 +31,75 @@ final class GML_Resource_Manifest_Store {
         return 'COALESCE(' . implode( ',', $values ) . ')';
     }
 
-    /** Read-only current inventory diagnostics, separate from translation jobs. */
-    public static function inventory_gaps( $language = '', $resource_id = 0, $page = 1 ) {
+    /** Shared read-only current-reference query; never creates work or source text. */
+    private static function inventory_read_plan( $language, $resource_id ) {
         global $wpdb;
         $languages = GML_Resource_Approval::get_reviewable_languages();
         if ( $language !== '' ) $languages = in_array( $language, $languages, true ) ? [ $language ] : [];
         $languages = array_slice( $languages, 0, 100 );
-        $empty = [ 'rows' => [], 'total' => 0, 'pages' => 0 ];
-        if ( ! $resource_id || ! $languages || ! self::tables_ready() ) return $empty;
+        if ( ! $languages || ! self::tables_ready() ) return [];
         $source = GML_Language_Utils::normalize_code( get_option( 'gml_source_lang', 'en' ) );
-        if ( $source === '' ) return $empty;
+        if ( $source === '' ) return [];
         $plan = []; $args = [];
         foreach ( $languages as $lang ) { $plan[] = 'SELECT %s AS lang,%s AS source_lang'; array_push( $args, $lang, $source ); }
         $plan = $wpdb->prepare( implode( ' UNION ALL ', $plan ), $args );
-        $m = self::manifest_table(); $s = self::relation_table();
-        $text = self::source_text_sql();
-        $keep = GML_Item_Resolution::available() ? GML_Item_Resolution::join_sql( 'm', 's', 'p.lang', 'p.source_lang' ) : ' LEFT JOIN (SELECT NULL AS id) k ON 1=0 ';
+        $m = self::manifest_table(); $s = self::relation_table(); $text = self::source_text_sql();
+        $keep = GML_Item_Resolution::available() ? GML_Item_Resolution::join_sql( 'm', 's', 'p.lang', 'p.source_lang' ) : ' LEFT JOIN (SELECT NULL AS id,0 AS source_bytes) k ON 1=0 ';
         $where = $wpdb->prepare( "m.discovery_state='complete' AND m.global_generation=%d", GML_Resource_Manifest_Manager::global_generation() );
         if ( $resource_id ) $where .= $wpdb->prepare( ' AND m.id=%d', $resource_id );
         $base = $wpdb->prepare( "FROM $m m INNER JOIN $s s ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
             CROSS JOIN ($plan) p
             LEFT JOIN {$wpdb->prefix}gml_index i ON i.source_hash=s.source_hash AND i.source_lang=%s AND i.target_lang=p.lang
             LEFT JOIN {$wpdb->prefix}gml_queue q ON q.id=(SELECT MAX(q2.id) FROM {$wpdb->prefix}gml_queue q2 WHERE q2.source_hash=s.source_hash AND q2.source_lang=%s AND q2.target_lang=p.lang AND q2.context_type=s.context_type)
-            $keep WHERE $where AND (($text) IS NULL OR ((i.id IS NULL OR i.status NOT IN ('auto','manual')) AND (k.id IS NULL OR i.status NOT IN ('auto','manual'))))", $source, $source );
+            $keep WHERE $where", $source, $source );
+        $kept = "(k.id IS NOT NULL AND (i.id IS NULL OR i.status IN ('auto','manual')))";
+        $missing = "NOT COALESCE((i.status IN ('auto','manual') OR $kept),0)";
+        $held = "(i.id IS NOT NULL AND i.status NOT IN ('auto','manual'))";
+        $queued = "(q.id IS NOT NULL AND q.status IN ('pending','processing','failed'))";
+        return compact( 'base', 'text', 'missing', 'held', 'queued', 'kept' );
+    }
+
+    /** Explicit global scopes are paged references, not an all-resource repair. */
+    public static function inventory_gaps( $language = '', $resource_id = 0, $page = 1, $scope = '' ) {
+        global $wpdb;
+        $empty = [ 'rows' => [], 'total' => 0, 'pages' => 0 ];
+        if ( ! in_array( $scope, [ '', 'all', 'unqueued', 'source_unavailable' ], true ) || ( ! $resource_id && $scope === '' ) ) return $empty;
+        $plan = self::inventory_read_plan( $language, $resource_id );
+        if ( ! $plan ) return $empty;
+        extract( $plan, EXTR_SKIP );
+        $unqueued = "($missing AND NOT $held AND NOT $queued AND ($text) IS NOT NULL)";
+        $condition = $scope === 'unqueued' ? $unqueued : ( $scope === 'source_unavailable' ? "($text) IS NULL" : "(($text) IS NULL OR $missing)" );
+        $base .= " AND ($condition)";
         $total = (int) $wpdb->get_var( "SELECT COUNT(*) $base" );
         if ( $wpdb->last_error !== '' ) return $empty + [ 'error' => 'inventory_read_failed' ];
         $rows = $wpdb->get_results( $wpdb->prepare( "SELECT m.id AS resource_id,m.resource_key,p.lang AS target_lang,s.source_hash,s.context_type,s.critical,
-            $text AS source_text,i.status AS translation_status,q.id AS queue_id,q.status AS queue_status $base
-            ORDER BY m.id DESC,p.lang,s.id LIMIT 20 OFFSET %d", ( max( 1, (int) $page ) - 1 ) * 20 ) );
+            $text AS source_text,COALESCE(OCTET_LENGTH($text),k.source_bytes,0) AS source_bytes,i.status AS translation_status,q.id AS queue_id,q.status AS queue_status,
+            CASE WHEN ($text) IS NULL THEN 'source_unavailable' WHEN $held THEN 'held' WHEN $unqueued THEN 'unqueued' ELSE 'queued' END AS issue_type
+            $base ORDER BY m.id DESC,p.lang,s.id LIMIT 20 OFFSET %d", ( max( 1, (int) $page ) - 1 ) * 20 ) );
         if ( $wpdb->last_error !== '' ) return $empty + [ 'error' => 'inventory_read_failed' ];
         return [ 'rows' => (array) $rows, 'total' => $total, 'pages' => (int) ceil( $total / 20 ) ];
+    }
+
+    /** Admin-only diagnostics caller: unique asset-language counts plus reference counts. */
+    public static function inventory_source_statistics( $language = '' ) {
+        global $wpdb;
+        $plan = self::inventory_read_plan( $language, 0 );
+        if ( ! $plan ) return [ 'languages' => [] ];
+        extract( $plan, EXTR_SKIP );
+        $rows = $wpdb->get_results( "SELECT lang,
+            SUM(CASE WHEN missing=1 AND held=0 AND queued=0 AND known_source=1 THEN 1 ELSE 0 END) AS translatable_unqueued,
+            SUM(CASE WHEN missing=1 AND held=0 AND queued=0 AND known_source=0 THEN 1 ELSE 0 END) AS source_unavailable_unqueued,
+            SUM(source_unavailable_refs) AS source_unavailable_references,SUM(unknown_length_refs) AS unknown_length_references,SUM(kept_refs) AS kept_references
+            FROM (SELECT p.lang,s.source_hash,MAX(CASE WHEN $missing THEN 1 ELSE 0 END) AS missing,
+                MAX(CASE WHEN $held THEN 1 ELSE 0 END) AS held,MAX(CASE WHEN $queued AND $missing THEN 1 ELSE 0 END) AS queued,
+                MAX(CASE WHEN ($text) IS NOT NULL THEN 1 ELSE 0 END) AS known_source,
+                SUM(CASE WHEN ($text) IS NULL THEN 1 ELSE 0 END) AS source_unavailable_refs,
+                SUM(CASE WHEN COALESCE(OCTET_LENGTH($text),k.source_bytes,0)=0 THEN 1 ELSE 0 END) AS unknown_length_refs,
+                SUM(CASE WHEN $kept THEN 1 ELSE 0 END) AS kept_refs $base GROUP BY p.lang,s.source_hash) assets GROUP BY lang", ARRAY_A );
+        if ( $wpdb->last_error !== '' ) return [ 'languages' => [], 'error' => 'inventory_read_failed' ];
+        $result = [];
+        foreach ( (array) $rows as $row ) { $lang = $row['lang']; unset( $row['lang'] ); $result[$lang] = array_map( 'intval', $row ); }
+        return [ 'languages' => $result ];
     }
 
     /** Metadata-only repair under the already locked manifest snapshot. */
