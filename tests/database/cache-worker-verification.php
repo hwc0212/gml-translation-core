@@ -93,6 +93,29 @@ $html='<!doctype html><html lang="en-US"><head><title>Cache original title</titl
 $sealed=GML_Cache_Proof::seal($html,$snapshot);
 if(!$snapshot || substr_count($sealed,'gml-cache-proof')!==1)echo 'PROOF_FIXTURE '.wp_json_encode(['snapshot'=>$snapshot,'uri'=>$_SERVER['REQUEST_URI'],'resource'=>GML_Resource_Identity::current_public()->to_array(),'is404'=>is_404(),'admin'=>is_admin(),'status'=>http_response_code()])."\n";
 gml_db_assert($snapshot && substr_count($sealed,'gml-cache-proof')===1 && GML_Cache_Proof::verify($sealed,$snapshot)==='','fresh render seals and verifies title, description, robots, canonical and body');
+$svg='<svg xmlns="http://www.w3.org/2000/svg"><defs>';
+foreach(['mail','close','arrow','phone','bars'] as $icon)$svg.='<symbol id="icon-'.$icon.'"><title>Icon '.$icon.'</title><path d="M0 0L2 2"/></symbol>';
+$svg.='</defs><use href="#icon-mail"/></svg>';
+$svg_html=str_replace('</body>',$svg.'</body>',$html);
+$svg_sealed=GML_Cache_Proof::seal($svg_html,$snapshot);
+gml_db_assert(substr_count($svg_sealed,'gml-cache-proof')===1 && strpos($svg_sealed,$svg)!==false && GML_Cache_Proof::verify($svg_sealed,$snapshot)==='','five SVG symbol titles seal and verify without changing SVG bytes');
+gml_db_assert(GML_Cache_Proof::verify(str_replace('Icon phone','Changed accessible icon',$svg_sealed),$snapshot)==='render_fields_changed','SVG accessible text remains covered by the signed body digest');
+$svg_only=str_replace('<title>Cache original title</title>','',$svg_html);
+gml_db_assert(GML_Cache_Proof::seal($svg_only,$snapshot)===$svg_only && !GML_Cache_Proof::can_store(true),'SVG titles never allow a title-less document to be sealed');
+$duplicate_title=str_replace('</title>','</title><title>Duplicate document title</title>',$html);
+gml_db_assert(GML_Cache_Proof::seal($duplicate_title,$snapshot)===$duplicate_title && !GML_Cache_Proof::can_store(true),'two real document titles cannot be sealed');
+$foreign='<svg><foreignObject><div><meta name="description" content="foreign"><meta name="robots" content="noindex"><link rel="canonical" href="https://foreign.invalid/"></div></foreignObject></svg>';
+$foreign_sealed=GML_Cache_Proof::seal(str_replace('</body>',$foreign.'</body>',$html),$snapshot);
+gml_db_assert(strpos($foreign_sealed,$foreign)!==false && GML_Cache_Proof::verify($foreign_sealed,$snapshot)==='','foreign SVG/body metadata is preserved but cannot supply document SEO fields');
+$bad_signature=preg_replace_callback('/(<meta name="gml-cache-proof" content=")[^".]+[.]([a-f0-9])/',static function($m){return $m[0][strlen($m[0])-1]==='a'?substr($m[0],0,-1).'b':substr($m[0],0,-1).'a';},$svg_sealed,1);
+gml_db_assert(GML_Cache_Proof::verify($bad_signature,$snapshot)==='invalid_render_signature','SVG-compatible extraction cannot bypass HMAC signature validation');
+foreach(['lang="en-US"'=>['lang="de"','wrong_language'],'index,follow'=>['noindex,follow','robots_policy_mismatch']] as $old=>$case){
+ $signed_wrong=GML_Cache_Proof::seal(str_replace($old,$case[0],$svg_html),$snapshot);
+ gml_db_assert(GML_Cache_Proof::verify($signed_wrong,$snapshot)===$case[1],'signed SVG page still enforces '.$case[1]);
+}
+gml_db_assert(GML_Cache_Proof::verify($svg_sealed,$snapshot,'noindex')==='robots_policy_mismatch','response-header noindex still participates in signed SVG page policy');
+$duplicate_proof=str_replace('</body>','<meta name="gml-cache-proof" content="extra"></body>',$svg_sealed);
+gml_db_assert(GML_Cache_Proof::verify($duplicate_proof,$snapshot)==='missing_render_proof','a second body proof still violates global proof uniqueness');
 $raw_head="<script>window.cacheExample='</head>';</script><!-- </head> -->";
 $with_code=str_replace('</head>',$raw_head.'</head>',$html);
 $code_sealed=GML_Cache_Proof::seal($with_code,$snapshot);

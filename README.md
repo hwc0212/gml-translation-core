@@ -1,5 +1,11 @@
 # GML Translation Core
 
+## 0.9.29 Document metadata scope (local candidate, 2026-12-02)
+
+Read cache-proof title, description, robots and canonical only from the HTML head. SVG symbol titles and foreign/body metadata cannot supply or duplicate document SEO fields. Keep the global pre-existing-proof guard, exact real-title/canonical cardinality, body digest (including SVG text), signature, snapshot, language, robots, lease and token checks. SVG markup is not rewritten. No schema, queue, retry or index-policy change. The existing no-canonical/noindex proof limitation remains.
+
+Adds offline DOM cases and signed SVG round trips to the existing database cache-worker regression. No production deployment or GitHub update is included.
+
 ## 0.9.28 Inventory integrity diagnostics (local candidate, 2026-12-01)
 
 Extend the existing read-only manifest lookup with explicit paged global scopes for unavailable source and verified-but-unqueued references. One aggregate query classifies unique source/target assets separately from per-resource references, Keep-source decisions and queue history. Hash-verified source fallback is unchanged. These helpers create no work, do not repair legacy NULL rows, and are called only by administrator views.

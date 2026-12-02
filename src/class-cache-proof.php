@@ -96,18 +96,21 @@ final class GML_Cache_Proof {
         if ( ! $loaded ) return null;
         $xpath = new DOMXPath( $dom );
         $text = static function( $value ) { return trim( preg_replace( '/\s+/u', ' ', html_entity_decode( $value, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) ) ); };
-        $titles = $dom->getElementsByTagName( 'title' );
+        $titles = $xpath->query( '/html/head/title' );
         $roots = $dom->getElementsByTagName( 'html' );
         $bodies = $dom->getElementsByTagName( 'body' );
         if ( $titles->length !== 1 || $roots->length !== 1 || $bodies->length !== 1 ) return null;
         $description = []; $robots = []; $canonical = [];
-        foreach ( $dom->getElementsByTagName( 'meta' ) as $tag ) {
+        // A pre-existing proof anywhere still prevents duplicate sealing.
+        if ( ! $allow_proof ) foreach ( $dom->getElementsByTagName( 'meta' ) as $tag ) {
+            if ( strtolower( $tag->getAttribute( 'name' ) ) === self::META ) return null;
+        }
+        foreach ( $xpath->query( '/html/head/meta' ) as $tag ) {
             $name = strtolower( $tag->getAttribute( 'name' ) );
-            if ( ! $allow_proof && $name === self::META ) return null;
             if ( $name === 'description' ) $description[] = $text( $tag->getAttribute( 'content' ) );
             if ( in_array( $name, [ 'robots', 'googlebot', 'bingbot' ], true ) ) $robots[] = strtolower( $tag->getAttribute( 'content' ) );
         }
-        foreach ( $dom->getElementsByTagName( 'link' ) as $tag ) {
+        foreach ( $xpath->query( '/html/head/link' ) as $tag ) {
             if ( strtolower( $tag->getAttribute( 'rel' ) ) === 'canonical' ) $canonical[] = $tag->getAttribute( 'href' );
         }
         if ( count( $description ) > 1 || count( $canonical ) !== 1 ) return null;
