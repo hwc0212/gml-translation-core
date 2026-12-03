@@ -175,6 +175,10 @@ expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/page-scheduling-cache.php"
 run_scenario php "$ROOT/inventory-cache-effects.php"
 run_scenario php "$ROOT/cache-worker-verification.php"
+run_scenario php "$ROOT/shortcode-controls.php"
+run_scenario php "$ROOT/reliability-editing.php"
+run_scenario php "$ROOT/editor-impact-ajax.php"
+expected_scenarios=$((expected_scenarios + 3))
 run_scenario php "$ROOT/manifest-source.php"
 expected_scenarios=$((expected_scenarios + 1))
 expected_scenarios=$((expected_scenarios + 2))

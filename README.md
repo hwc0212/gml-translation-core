@@ -1,5 +1,9 @@
 # GML Translation Core
 
+## 0.9.30 local candidate (2026-12-03)
+
+Preserve registered shortcode control syntax while retaining rendered/enclosed text. Add read-only shared-asset impact snapshots and transactional guards to the existing editor. Record bounded cache-proof difference digests and real timestamps; normalize an unassigned blog alias to the actual front page on static homes. Keep schema 3.7.0, translation keys, index gates, HMAC, leases, exact-token acknowledgement and AI pause unchanged.
+
 ## 0.9.29 Document metadata scope (local candidate, 2026-12-02)
 
 Read cache-proof title, description, robots and canonical only from the HTML head. SVG symbol titles and foreign/body metadata cannot supply or duplicate document SEO fields. Keep the global pre-existing-proof guard, exact real-title/canonical cardinality, body digest (including SVG text), signature, snapshot, language, robots, lease and token checks. SVG markup is not rewritten. No schema, queue, retry or index-policy change. The existing no-canonical/noindex proof limitation remains.

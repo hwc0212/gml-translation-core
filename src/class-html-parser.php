@@ -74,10 +74,12 @@ class GML_HTML_Parser {
 
         $tokens = [];
         $tokenise = static function( $markup ) use ( &$tokens ) {
+            $markup = strtr( $markup, $tokens );
             $token = '<!--GMLURL_' . count( $tokens ) . '_' . md5( $markup ) . '-->';
             $tokens[ $token ] = $markup;
             return $token;
         };
+        $html = self::map_shortcode_controls( $html, $tokenise );
         $html = $this->tokenize_markup( $html, $replacements, $tokenise );
 
         $safe_replacements = [];
@@ -419,9 +421,12 @@ class GML_HTML_Parser {
         }
 
         if ( $node->nodeType === XML_TEXT_NODE ) {
-            $text = trim( $node->nodeValue );
-            if ( $text !== '' && ! $this->skip_text( $text ) ) {
-                $nodes[] = [ 'type' => 'text', 'text' => $text, 'hash' => md5( $text ), 'context_type' => 'text' ];
+            // Control markers left in rendered HTML are not language assets.
+            // Never execute a callback here; only split around registered syntax.
+            $segments = explode( "\0", self::map_shortcode_controls( $node->nodeValue, static function() { return "\0"; } ) );
+            foreach ( $segments as $segment ) {
+                $text = trim( $segment );
+                if ( $text !== '' && ! $this->skip_text( $text ) ) $nodes[] = [ 'type' => 'text', 'text' => $text, 'hash' => md5( $text ), 'context_type' => 'text' ];
             }
             return;
         }
@@ -490,7 +495,26 @@ class GML_HTML_Parser {
         return false;
     }
 
+    /** Map registered shortcode delimiters only; retain enclosed customer text. */
+    private static function map_shortcode_controls( $text, callable $map, $depth = 0 ) {
+        if ( $depth >= 32 ) return $map( $text );
+        global $shortcode_tags;
+        if ( ! is_array( $shortcode_tags ) || ! $shortcode_tags || ! function_exists( 'get_shortcode_regex' ) || strpos( $text, '[' ) === false ) return $text;
+        $pattern = '/' . get_shortcode_regex( array_keys( $shortcode_tags ) ) . '/s';
+        return preg_replace_callback( $pattern, static function( $match ) use ( $map, $depth ) {
+            // Escaped shortcode syntax is intentional visible text.
+            if ( $match[1] === '[' && $match[6] === ']' ) return $match[0];
+            $open = '[' . $match[2] . $match[3] . $match[4] . ']';
+            if ( isset( $match[5] ) && $match[5] !== '' ) return $match[1] . $map( $open ) . self::map_shortcode_controls( $match[5], $map, $depth + 1 ) . $map( '[/' . $match[2] . ']' ) . $match[6];
+            // Empty enclosing shortcodes still have a closing delimiter.
+            $close = substr( $match[0], -strlen( '[/' . $match[2] . ']' ) ) === '[/' . $match[2] . ']' ? '[/' . $match[2] . ']' : '';
+            return $match[1] . $map( $open . $close ) . $match[6];
+        }, $text );
+    }
+
     private function skip_text( $text ) {
+        // An unrendered control inside an attribute is not a safe text unit.
+        if ( self::map_shortcode_controls( $text, static function() { return ''; } ) !== $text ) return true;
         if ( GML_Translation_Text::is_technical_only( $text ) ) return true;
         if ( is_numeric( $text ) ) return true;
         if ( mb_strlen( $text ) < 2 ) return true;

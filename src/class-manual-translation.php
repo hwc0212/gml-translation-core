@@ -20,6 +20,32 @@ final class GML_Manual_Translation {
         return ['queue'=>$queue,'resources'=>$refs,'tm'=>$tm];
     }
 
+    /** Read-only existing-asset impact; capped safely, never a scan or cache write. */
+    public static function editor_snapshot( $id, $locking = false ) {
+        global $wpdb;
+        if ( ! current_user_can( 'manage_options' ) || ! GML_Resource_Manifest_Store::tables_ready() ) return [];
+        $tm = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$wpdb->prefix}gml_index WHERE id=%d" . ( $locking ? ' FOR UPDATE' : '' ), (int) $id ), ARRAY_A );
+        if ( ! $tm || ! hash_equals( md5( $tm['source_text'] ), $tm['source_hash'] ) ) return [];
+        $m = GML_Resource_Manifest_Store::manifest_table(); $s = GML_Resource_Manifest_Store::relation_table();
+        $refs = $wpdb->get_results( $wpdb->prepare( "SELECT m.id,m.resource_key,m.manifest_generation,m.manifest_fingerprint,m.global_generation,m.discovery_state,m.source_revision,s.context_type,s.context_key
+            FROM $m m INNER JOIN $s s ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
+            WHERE s.source_hash=%s ORDER BY m.id LIMIT 1001" . ( $locking ? ' FOR UPDATE' : '' ), $tm['source_hash'] ), ARRAY_A );
+        if ( $wpdb->last_error !== '' || count( (array) $refs ) > 1000 ) return [];
+        // Read current DB configuration, including inside a mutation transaction.
+        $config = $wpdb->get_results( $wpdb->prepare( "SELECT option_name,option_value FROM {$wpdb->options} WHERE option_name IN (%s,%s,%s) ORDER BY option_name" . ( $locking ? ' FOR UPDATE' : '' ),
+            GML_Resource_Manifest_Manager::GLOBAL_OPTION, 'gml_source_lang', 'gml_languages' ), ARRAY_A );
+        if ( $wpdb->last_error !== '' ) return [];
+        return [ 'tm' => $tm, 'resources' => (array) $refs, 'configuration' => $config ];
+    }
+
+    /** Validate the preview again under the existing M/R/S + TM transaction. */
+    public static function editor_guard( $id, $expected ) {
+        return static function() use ( $id, $expected ) {
+            $snapshot = self::editor_snapshot( $id, true );
+            return $snapshot && is_string( $expected ) && hash_equals( self::token( $snapshot ), $expected );
+        };
+    }
+
     public static function token(array $snapshot) { return hash('sha256',wp_json_encode($snapshot)); }
     public static function job() { return (array)get_option(self::JOB,[]); }
     public static function pending_id() {

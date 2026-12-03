@@ -161,9 +161,12 @@ final class GML_Resource_Cache_Worker {
                         if ( ! is_array( $result ) || ! in_array( $result['state'] ?? '', [ 'requested', 'verified', 'adapter_confirmed' ], true ) ) {
                             $attempts = min( 30, (int) ( $previous['attempts'] ?? 0 ) + 1 );
                             $error = is_array( $result ) ? sanitize_key( $result['error'] ?? 'adapter_failed' ) : 'adapter_failed';
+                            $diagnostic = GML_Cache_Proof::safe_diagnostic( is_array( $result ) ? ( $result['diagnostic'] ?? [] ) : [] );
                             $result = $previous + [ 'requested_at' => null ];
                             $result['state'] = $attempts >= self::MAX_ATTEMPTS ? 'failed' : 'retry';
                             $result['attempts'] = $attempts; $result['error'] = substr( $error, 0, 120 );
+                            unset( $result['diagnostic'] );
+                            if ( $diagnostic ) $result['diagnostic'] = $diagnostic;
                             $result['next_due'] = $result['state'] === 'failed' ? null : time() + min( 3600, 30 * ( 2 ** min( 7, $attempts - 1 ) ) );
                         } else {
                             $result = array_intersect_key( $result, array_flip( [ 'state', 'requested_at', 'verified_at', 'next_due', 'scope', 'attempts' ] ) );

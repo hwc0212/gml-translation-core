@@ -72,6 +72,11 @@ cache_fixture_reset($ids);GML_Page_Cache::invalidate_resources([$ids[0]]);
 $adapter=static function(){return ['error'=>str_repeat('failure_',80)];};GML_Resource_Cache_Worker::run();
 $c=GML_Resource_Cache_Worker::cursor($ids[0]);
 gml_db_assert(strlen($c['providers']['0:fixture']['error'])<=120,'diagnostic errors have bounded length');
+cache_fixture_reset($ids);GML_Page_Cache::invalidate_resources([$ids[0]]);
+$adapter=static function(){return ['error'=>'render_fields_changed','diagnostic'=>['observed_at'=>time(),'raw_html'=>'PRIVATE','differences'=>['body_digest'=>['signed_digest'=>str_repeat('a',64),'observed_digest'=>str_repeat('b',64)]]]];};
+GML_Resource_Cache_Worker::run();$c=GML_Resource_Cache_Worker::cursor($ids[0]);$e=$c['providers']['0:fixture']['diagnostic']??[];
+gml_db_assert(isset($e['differences']['body_digest']) && strpos(wp_json_encode($c),'PRIVATE')===false,'worker retains bounded mismatch evidence with the current token and never raw HTML');
+
 wp_set_current_user(0);
 gml_db_assert(GML_Resource_Cache_Worker::retry($ids[0])===false,'cache retry requires administrator permission');
 wp_set_current_user(1);
@@ -100,6 +105,15 @@ $svg_html=str_replace('</body>',$svg.'</body>',$html);
 $svg_sealed=GML_Cache_Proof::seal($svg_html,$snapshot);
 gml_db_assert(substr_count($svg_sealed,'gml-cache-proof')===1 && strpos($svg_sealed,$svg)!==false && GML_Cache_Proof::verify($svg_sealed,$snapshot)==='','five SVG symbol titles seal and verify without changing SVG bytes');
 gml_db_assert(GML_Cache_Proof::verify(str_replace('Icon phone','Changed accessible icon',$svg_sealed),$snapshot)==='render_fields_changed','SVG accessible text remains covered by the signed body digest');
+$diagnostic=null;$changed=str_replace('Icon phone','Changed accessible icon',$svg_sealed);
+gml_db_assert(GML_Cache_Proof::verify($changed,$snapshot,'',$diagnostic)==='render_fields_changed' && array_keys($diagnostic['differences'])===['body_digest'],'signed verification identifies only the changed body field');
+gml_db_assert(isset($diagnostic['rendered_at'],$diagnostic['observed_at']) && strpos(wp_json_encode($diagnostic),'Changed accessible icon')===false,'verification records real render/observation times and digests without page text');
+$description_change=str_replace('Original description','New secret description',$svg_sealed);$diagnostic=null;
+gml_db_assert(GML_Cache_Proof::verify($description_change,$snapshot,'',$diagnostic)==='render_fields_changed' && array_keys($diagnostic['differences'])===['description'],'head description mismatch has its own field evidence');
+$unsafe=['observed_at'=>time(),'secret'=>'do-not-store','extraction_reason'=>'arbitrary-secret','differences'=>['title'=>['signed_digest'=>str_repeat('a',64),'observed_digest'=>str_repeat('b',64),'source_text'=>'hidden'],'unknown'=>['signed_digest'=>str_repeat('a',64),'observed_digest'=>str_repeat('b',64)]]];
+$safe=GML_Cache_Proof::safe_diagnostic($unsafe);
+gml_db_assert(array_keys($safe)===['observed_at','differences'] && array_keys($safe['differences'])===['title'] && count($safe['differences']['title'])===2,'diagnostic whitelist strips arbitrary keys and raw text');
+
 $svg_only=str_replace('<title>Cache original title</title>','',$svg_html);
 gml_db_assert(GML_Cache_Proof::seal($svg_only,$snapshot)===$svg_only && !GML_Cache_Proof::can_store(true),'SVG titles never allow a title-less document to be sealed');
 $duplicate_title=str_replace('</title>','</title><title>Duplicate document title</title>',$html);
@@ -162,6 +176,16 @@ gml_db_assert($front_before && $front_before===$posts_before,'default blog home 
 $alias=GML_Resource_Manifest_Store::get_by_key($posts->get_key());
 GML_Page_Cache::invalidate_resources([(int)$alias->id]);
 gml_db_assert(GML_Cache_Proof::snapshot($front,'en',$front->get_source_url())!==$front_before,'mutation of any home alias fences the shared URL proof');
+update_option('show_on_front','page');update_option('page_on_front',$post_id);update_option('page_for_posts',0);
+$static_front=GML_Resource_Identity::front_page();$unassigned_posts=GML_Resource_Identity::posts_page();
+gml_db_assert(GML_Resource_Manifest_Store::save_complete($static_front,[['text'=>'Static alias body','context_type'=>'text']])===true && GML_Resource_Manifest_Store::save_complete($unassigned_posts,[['text'=>'Static alias body','context_type'=>'text']])===true,'static front and unassigned blog alias have current manifests');
+$static_snapshot=GML_Cache_Proof::snapshot($static_front,'en',$static_front->get_source_url());
+gml_db_assert($static_snapshot && $static_snapshot===GML_Cache_Proof::snapshot($unassigned_posts,'en',$unassigned_posts->get_source_url()),'static home and unassigned blog alias verify the actual public front-page identity');
+$static_alias=GML_Resource_Manifest_Store::get_by_key($unassigned_posts->get_key());GML_Page_Cache::invalidate_resources([(int)$static_alias->id]);
+gml_db_assert(GML_Cache_Proof::snapshot($static_front,'en',$static_front->get_source_url())!==$static_snapshot,'static-home alias mutation still invalidates the shared signed proof');
+$assigned_id=wp_insert_post(['post_type'=>'page','post_status'=>'publish','post_title'=>'Assigned separate blog']);update_option('page_for_posts',$assigned_id);$assigned=GML_Resource_Identity::posts_page();GML_Resource_Manifest_Store::save_complete($assigned,[['text'=>'Assigned blog body','context_type'=>'text']]);
+$assigned_snapshot=GML_Cache_Proof::snapshot($assigned,'en',$assigned->get_source_url());
+gml_db_assert($assigned_snapshot && $assigned_snapshot['resource_id']!==GML_Cache_Proof::snapshot($static_front,'en',$static_front->get_source_url())['resource_id'],'explicit separate blog page keeps its independent proof identity');
 echo "OK cache lease, scheduler and shared URL regressions\n";
 // Read-only public cache probes must not enqueue on a MISS with active AI.
 class GML_Cache_Enqueue_Fixture extends GML_Translator {
