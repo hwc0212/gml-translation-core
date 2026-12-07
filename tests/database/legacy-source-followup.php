@@ -1,0 +1,28 @@
+<?php
+/** Synthetic legacy EN metadata: repair is explicit, missing translation stays missing. */
+require __DIR__.'/bootstrap.php';gml_test_product_init();wp_set_current_user(1);gml_db_assert(GML_Installer::activate()===true,'legacy followup schema ready');
+update_option('blog_public',1);update_option('gml_source_lang','en');update_option('gml_languages',array_map(static function($l){return ['code'=>$l,'enabled'=>true];},['de','es','fr','ru']));update_option('gml_multilingual_enabled',true);update_option('gml_ai_translation_enabled',false);update_option('gml_translation_paused',true);
+$known=[];for($i=0;$i<166;$i++)$known[]='Verified synthetic inventory detail '.sprintf('%03d',$i).'.';
+$html='<html><body>'.implode('',array_map(static function($s){return '<p>'.esc_html($s).'</p>';},array_merge($known,['EN']))).'</body></html>';
+$render=new class{public $html;function render($r){return $this->html;}};$render->html=$html;$parser=new GML_HTML_Parser();$nodes=$parser->parse($html)['nodes'];
+$id=wp_insert_post(['post_type'=>'page','post_status'=>'publish','post_title'=>'Synthetic legacy metadata']);$resource=GML_Resource_Identity::for_post($id);$tm=$wpdb->prefix.'gml_index';$queue=$wpdb->prefix.'gml_queue';
+foreach($known as $text)foreach(['de','es','fr','ru'] as $lang)$wpdb->insert($tm,['source_hash'=>md5($text),'source_text'=>$text,'source_lang'=>'en','target_lang'=>$lang,'translated_text'=>strtoupper($lang).' '.$text,'context_type'=>'text','status'=>'manual']);
+gml_db_assert((new GML_Resource_Manifest_Discovery($render))->discover($resource)===true,'synthetic 167-item inventory discovered');$m=GML_Resource_Manifest_Store::get_by_key($resource->get_key());$s=GML_Resource_Manifest_Store::relation_table();
+gml_db_assert(md5('EN')==='aa85f1840e282d8a8304dbc2c0d7c9b2','reported language-label identifier matches exact EN bytes');
+$wpdb->update($s,['source_text'=>null],['resource_id'=>$m->id,'source_hash'=>md5('EN')]);GML_Resource_Readiness::recalculate_resources([$m->id]);
+foreach(['de','es','fr','ru'] as $lang){$status=GML_Public_Eligibility::get_status($resource,$lang);gml_db_assert($status['page_readiness']['translated_count']===166 && $status['page_readiness']['required_count']===167 && $status['page_readiness']['unknown_source_count']===1 && !$status['public_eligible'],'synthetic '.$lang.' stored source gap blocks partial readiness despite item ratio');}
+$tm_before=hash('sha256',wp_json_encode($wpdb->get_results("SELECT * FROM $tm ORDER BY id",ARRAY_A)));$queue_before=$wpdb->get_results("SELECT * FROM $queue ORDER BY id",ARRAY_A);$source_before=$wpdb->get_results($wpdb->prepare("SELECT * FROM $s WHERE resource_id=%d ORDER BY id",$m->id),ARRAY_A);
+// No content changed. A schema/version check is deliberately not an implicit full scan.
+update_option('gml_db_version','3.6.0');gml_db_assert(GML_Installer::activate()===true,'nullable metadata upgrade succeeds');gml_db_assert($source_before===$wpdb->get_results($wpdb->prepare("SELECT * FROM $s WHERE resource_id=%d ORDER BY id",$m->id),ARRAY_A),'upgrade retains legacy NULL source and does not invent metadata or silently refresh it');
+$before=GML_Resource_Manifest_Store::get_by_key($resource->get_key());$refresh=(new GML_Resource_Manifest_Discovery($render))->refresh_inventory($resource,GML_Resource_Manifest_Store::snapshot_version($before),$resource->get_source_revision());gml_db_assert($refresh===true,'explicit inventory-only refresh reuses the authoritative synthetic source');$after=GML_Resource_Manifest_Store::get_by_key($resource->get_key());
+gml_db_assert((int)$after->manifest_generation===(int)$before->manifest_generation && $after->manifest_fingerprint===$before->manifest_fingerprint,'same members restore source metadata without advancing manifest generation/fingerprint');
+foreach(['de','es','fr','ru'] as $lang){$status=GML_Public_Eligibility::get_status($resource,$lang);gml_db_assert($status['page_readiness']['translated_count']===166 && $status['page_readiness']['required_count']===167 && $status['page_readiness']['unknown_source_count']===0 && $status['public_eligible'] && $status['reason']==='eligible_partial','synthetic '.$lang.' real length restores eligible_partial while untranslated EN remains');}
+gml_db_assert($tm_before===hash('sha256',wp_json_encode($wpdb->get_results("SELECT * FROM $tm ORDER BY id",ARRAY_A))) && $queue_before===$wpdb->get_results("SELECT * FROM $queue ORDER BY id",ARRAY_A),'metadata repair neither translates EN nor creates any queue entry or overwrites manual text');
+gml_db_assert(!$wpdb->get_var($wpdb->prepare("SELECT id FROM $tm WHERE source_hash=%s",md5('EN'))),'no hash translation, Keep source or fabricated EN translation inserted');
+gml_db_assert($GLOBALS['gml_test_http_calls']===0,'synthetic inventory refresh makes no external/model request');
+// Without an external adapter, cache outbox is retained and no purge is inferred.
+$adapters=static function(){return [];};add_filter('gml_resource_cluster_cache_adapters',$adapters,999);add_filter('wp_doing_cron','__return_true');$pending=GML_Page_Cache::pending_clusters(100);GML_Resource_Cache_Worker::run();
+gml_db_assert((get_option('gml_resource_cache_worker_status')['state']??'')==='adapter_required' && GML_Page_Cache::pending_clusters(100)===$pending,'no-adapter worker retains pending resources without claiming verification or purge');
+remove_filter('gml_resource_cluster_cache_adapters',$adapters,999);remove_filter('wp_doing_cron','__return_true');
+gml_db_assert($GLOBALS['gml_test_http_calls']===0 && get_option('gml_translation_paused'),'no-adapter observation does not resume translation or call providers');
+echo "OK explicit legacy source refresh and no-adapter boundary\n";

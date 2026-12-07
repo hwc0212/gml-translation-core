@@ -180,6 +180,12 @@ run_scenario php "$ROOT/reliability-editing.php"
 run_scenario php "$ROOT/editor-impact-ajax.php"
 expected_scenarios=$((expected_scenarios + 3))
 run_scenario php "$ROOT/manifest-source.php"
+run_scenario php "$ROOT/legacy-source-followup.php"
+expected_scenarios=$((expected_scenarios + 1))
+if [ -f "$GML_TEST_WP_ROOT/wp-content/plugins/woocommerce/woocommerce.php" ] && [ -f "$GML_TEST_PRODUCT_DIR/tests/fixtures/wc-gallery-alt-translations.json" ]; then
+    run_scenario php "$ROOT/wc-thumbnail-alt.php"
+    expected_scenarios=$((expected_scenarios + 1))
+fi
 expected_scenarios=$((expected_scenarios + 1))
 expected_scenarios=$((expected_scenarios + 2))
 expected_scenarios=$((expected_scenarios + 2))

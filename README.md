@@ -1,5 +1,9 @@
 # GML Translation Core
 
+## 0.9.31 local candidate (2026-12-07)
+
+Translate WooCommerce gallery data-thumb-alt through the existing scoped natural-language attribute pipeline. Keep media/control data opaque, reuse existing image-alt assets and preserve missing-source fallbacks. Add real WooCommerce and legacy source-metadata followup regressions. No schema, migration, readiness threshold, provider, cache queue or scheduling change.
+
 ## 0.9.30 local candidate (2026-12-03)
 
 Preserve registered shortcode control syntax while retaining rendered/enclosed text. Add read-only shared-asset impact snapshots and transactional guards to the existing editor. Record bounded cache-proof difference digests and real timestamps; normalize an unassigned blog alias to the actual front page on static homes. Keep schema 3.7.0, translation keys, index gates, HMAC, leases, exact-token acknowledgement and AI pause unchanged.

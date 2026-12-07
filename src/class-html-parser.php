@@ -192,6 +192,7 @@ class GML_HTML_Parser {
             $context['tag_excluded'] = $excluded;
             if ( $excluded || in_array( $name_text, $this->skip_tags, true ) ) return $tag;
             $allowed = $this->text_attrs;
+            if ( $name_text === 'div' && in_array( 'woocommerce-product-gallery__image', $classes, true ) ) $allowed[] = 'data-thumb-alt';
             if ( $name_text === 'meta' ) {
                 $meta_name = strtolower( ( $attributes['name'] ?? '' ) ?: ( $attributes['property'] ?? '' ) );
                 if ( in_array( $meta_name, $this->seo_meta_names, true ) ) $allowed[] = 'content';
@@ -406,6 +407,7 @@ class GML_HTML_Parser {
             if ( $tag === 'title' ) { $this->extract_title( $node, $nodes ); return; }
 
             $attrs = $this->text_attrs;
+            if ( $tag === 'div' && in_array( 'woocommerce-product-gallery__image', preg_split( '/\s+/', $node->getAttribute( 'class' ) ), true ) ) $attrs[] = 'data-thumb-alt';
             if ( $tag === 'input' && $this->input_has_ui_value( $node->getAttribute( 'type' ), $node->getAttribute( 'name' ) ) ) {
                 $attrs[] = 'value';
             }
