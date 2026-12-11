@@ -10,10 +10,12 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 require_once __DIR__ . '/class-translation-text.php';
+require_once __DIR__ . '/class-manual-publish.php';
 
 class GML_Translation_Translator {
 	const MAX_SOURCE_BYTES = 32768;
 
+    private $enqueue_subject = null;
     private static $memory_cache = [];
 	private static $known_missing = [];
 	private static $dict_loaded   = [];
@@ -58,9 +60,12 @@ class GML_Translation_Translator {
             }
         }
 
+        $subject = $parsed['resource'] ?? ( class_exists( 'GML_Resource_Identity' ) ? GML_Resource_Identity::current_public() : null );
+        $observed = GML_Manual_Publish::observe_resource( $subject, array_keys( $unique ) );
 		$dictionary = $this->load_dictionary_for_hashes( $source_lang, $target_lang, array_keys( $unique ) );
         $uncached   = [];
         $subject=$parsed['resource']??(class_exists('GML_Resource_Identity')?GML_Resource_Identity::current_public():null);
+        $this->enqueue_subject = $subject;
         $kept=class_exists('GML_Item_Resolution')?GML_Item_Resolution::kept_hashes($subject,$target_lang):[];
         foreach ( $unique as $hash => $item ) {
             if(isset($kept[$hash]) && $kept[$hash]['context_type']===$item['context_type'] && hash_equals($kept[$hash]['source_digest'],hash('sha256',$item['text']))) {
@@ -72,7 +77,7 @@ class GML_Translation_Translator {
             }
         }
 
-        if ( $uncached && ( $discovery || apply_filters( 'gml_translation_frontend_enqueue', true ) )
+        if ( ! is_wp_error( $observed ) && $uncached && ( $discovery || apply_filters( 'gml_translation_frontend_enqueue', true ) )
             && $this->ai_translation_available()
             && ( ! get_option( 'gml_translation_paused', false ) || $discovery )
             && ! is_array( get_option( 'gml_translation_circuit_breaker', false ) ) ) {
@@ -98,6 +103,9 @@ class GML_Translation_Translator {
         // Legacy queues lack a unique key. Never wait on a competing page request.
         if ( (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) !== 1 ) return false;
         try {
+            $blocked = GML_Manual_Publish::blocked_hashes( array_keys( $uncached ), $this->enqueue_subject );
+            $uncached = array_diff_key( $uncached, array_fill_keys( $blocked, true ) );
+            if ( ! $uncached ) return 0;
             $queue_table    = $wpdb->prefix . 'gml_queue';
             $already_queued = [];
             foreach ( array_chunk( array_keys( $uncached ), 500 ) as $hashes ) {

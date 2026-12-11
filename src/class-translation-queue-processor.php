@@ -18,8 +18,11 @@ require_once __DIR__ . '/class-translation-text.php';
 require_once __DIR__ . '/class-atomic-option-lock.php';
 require_once __DIR__ . '/class-translation-activity.php';
 require_once __DIR__ . '/class-translation-budget.php';
+require_once __DIR__ . '/class-manual-publish.php';
 
 abstract class GML_Translation_Queue_Processor {
+
+    private $manual_publish_hashes = [];
 
     const TEXT_DOMAIN = 'gml-translate';
     const CRON_HOOK = 'gml_process_queue';
@@ -146,6 +149,7 @@ abstract class GML_Translation_Queue_Processor {
         if (!$this->slice_manual && GML_Manual_Translation::pending_id()) return 'manual_preemption';
         if ($this->slice_language !== '' && !in_array($this->slice_language,GML_Translation_Queue_Scope::enabled_languages(),true)) return 'language_disabled';
         if ($this->slice_scope !== '' && !hash_equals($this->slice_scope,$this->scope_fingerprint())) return 'scope_changed';
+        if ( $this->manual_publish_hashes && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) return 'manual_publish_protected';
         return '';
     }
 
@@ -202,6 +206,7 @@ abstract class GML_Translation_Queue_Processor {
         $this->slice_manual=$manual_id;
         $this->slice_token='';
         $this->slice_language=''; $this->slice_scope='';
+        $this->manual_publish_hashes=[];
         $guard=$this->request_guard();
         if ($guard!=='') { $this->slice['exit_reason']=$guard; return; }
         if ($manual_id && !GML_Translation_State::multilingual_enabled()) return;
@@ -264,7 +269,7 @@ abstract class GML_Translation_Queue_Processor {
             }
             if ( $manual_id ) $scopes = [ 'id=' . (int)$manual_id ];
             if ( ! $scopes ) return;
-            $scope_sql = ' AND (' . implode( ' OR ', $scopes ) . ')';
+            $scope_sql = ' AND (' . implode( ' OR ', $scopes ) . ')' . GML_Manual_Publish::exclusion_sql( 'q' );
             $limit      = (int) static::BATCH_SIZE;
             $query      = "SELECT q.* FROM $queue_table q
                  WHERE status = 'pending' AND attempts < 3
@@ -384,6 +389,12 @@ abstract class GML_Translation_Queue_Processor {
                 return;
             }
 
+            $this->manual_publish_hashes = array_map( static function( $item ) { return $item->source_hash; }, $items );
+            if ( GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) {
+                $this->release_processing_items( $wpdb, $queue_table, $ids );
+                $this->slice['exit_reason'] = 'manual_publish_protected';
+                return;
+            }
             $texts      = array_map( static function( $item ) { return (string) $item->source_text; }, $items );
             $source     = (string) $first->source_lang;
             $target     = (string) $first->target_lang;
@@ -720,7 +731,7 @@ abstract class GML_Translation_Queue_Processor {
         $current_scope = class_exists( 'GML_Translation_Readiness' )
             ? GML_Translation_Readiness::current_queue_scope_sql( 'q' )
             : '';
-        $current_scope = $current_scope !== '' ? ' AND ' . $current_scope : '';
+        $current_scope = ( $current_scope !== '' ? ' AND ' . $current_scope : '' ) . GML_Manual_Publish::exclusion_sql( 'q' );
         $ids   = $wpdb->get_col( $wpdb->prepare(
             "SELECT q.id FROM $table q WHERE q.status = 'failed' AND q.target_lang = %s$current_scope
              ORDER BY priority DESC, created_at ASC LIMIT %d",

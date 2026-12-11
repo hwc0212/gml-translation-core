@@ -195,6 +195,22 @@ expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/item-resolution.php"
 run_scenario php "$ROOT/inventory-integrity.php"
 expected_scenarios=$((expected_scenarios + 1))
+# Manual-publish tests exercise the native Translate admin adapter as well as Core.
+if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
+    export GML_MANUAL_TEST_BARRIERS="$(mktemp -d)"
+    for manual_case in flow queued-retry unexpected-shared cancel conflicts-failure busy inflight concurrent-prepare admin-provider identity-effects multi-resource configuration-storage; do
+        rm -f "$GML_MANUAL_TEST_BARRIERS"/*
+        run_scenario php "$ROOT/manual-publish/protection.php" "$manual_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
+    for refinement_case in large-new large-full declared-limit read-fail old-generation growth-unused growth-declared active-read-fail cas-new-ref history-finish history-queued finish-gap durable-discovery manifest-rollback observe-concurrency finish-observe-race same-second-source late-source-cas observe-write-fail identity-limit; do
+        rm -f "$GML_MANUAL_TEST_BARRIERS"/*
+        run_scenario php "$ROOT/manual-publish/refinement.php" "$refinement_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
+    rm -r "$GML_MANUAL_TEST_BARRIERS"
+    unset GML_MANUAL_TEST_BARRIERS
+fi
 if [ -f "$GML_TEST_PRODUCT_DIR/tests/database/uninstall.php" ]; then
     expected_scenarios=$((expected_scenarios + 1))
     run_scenario php "$GML_TEST_PRODUCT_DIR/tests/database/uninstall.php"

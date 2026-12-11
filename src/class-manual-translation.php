@@ -62,6 +62,7 @@ final class GML_Manual_Translation {
             if(self::pending_id()) return new WP_Error('manual_busy','Another explicit item is being processed.');
             $snapshot=self::snapshot($id);
             if(!$snapshot || !hash_equals(self::token($snapshot),(string)$expected)) return new WP_Error('source_conflict','The source or translation changed. Refresh and review it again.');
+            if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ] ) ) return new WP_Error( 'manual_publish_protected', 'This source is protected for manual publishing. No AI request was created.' );
             $previous=self::job();
             if(($previous['requested_at']??0)>time()-30) return new WP_Error('rate_limited','Wait 30 seconds before another explicit request.');
             if(!in_array($snapshot['queue']['target_lang'],GML_Language_Utils::enabled_local_target_codes(),true)) return new WP_Error('language_disabled','This local language is disabled.');

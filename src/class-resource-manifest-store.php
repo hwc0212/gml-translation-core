@@ -163,6 +163,11 @@ final class GML_Resource_Manifest_Store {
         $relations = self::relation_table();
         $manifest = self::lock_current_snapshot( $resource->get_key(), $expected, $scanned_global, $global );
         if ( is_wp_error( $manifest ) ) return $manifest;
+        if ( class_exists( 'GML_Manual_Publish' ) ) {
+            $observed = GML_Manual_Publish::observe_resource( $resource, array_keys( $strings ), true );
+            if ( is_wp_error( $observed ) ) { $wpdb->query( 'ROLLBACK' ); return $observed; }
+        }
+
 
         // A repeated authoritative scan of the exact same source snapshot must
         // not revoke a human approval. Real source revisions, manifest content,

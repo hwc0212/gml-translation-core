@@ -1,5 +1,11 @@
 # GML Translation Core
 
+## 0.9.32 Manual publishing preparation (review candidate, 2026-12-11)
+
+Prepare an exact human translation before publishing its source while global AI stays enabled. Reuse the existing missing-only TM mutation, worker lease, manifest transaction, retry selectors and provider boundary. New preparations explicitly choose declared/new assets or full-page protection; existing scope-less local.2 preparations remain full-page. Bound shared-write review to the declared text, separate storage errors from real limits, retain observed identities and reject incomplete or concurrent finish attempts using the locking read's current value. Current-generation live references and unfinished queue tuples remain required; source-content confirmation does not change global fingerprint or index policy.
+
+This commit retains the already tested caption/readiness prerequisites in a separate parent commit. No schema migration, automatic AI resume, forced index, new queue or production operation. Only GML Translate is to consume this Core candidate; GML SEO and LangVela remain unchanged. See [scope, safety and isolated acceptance](docs/manual-publishing-0.9.32.txt).
+
 ## 0.9.31 local candidate (2026-12-07)
 
 Translate WooCommerce gallery data-thumb-alt through the existing scoped natural-language attribute pipeline. Keep media/control data opaque, reuse existing image-alt assets and preserve missing-source fallbacks. Add real WooCommerce and legacy source-metadata followup regressions. No schema, migration, readiness threshold, provider, cache queue or scheduling change.
