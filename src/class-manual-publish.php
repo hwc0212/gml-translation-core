@@ -241,9 +241,19 @@ final class GML_Manual_Publish {
         if ( $wpdb->last_error !== '' ) return new WP_Error( 'gml_manual_storage', 'Transactional source and queue storage could not be checked.' );
         foreach ( $tables as $table ) if ( strtoupper( (string) ( $engines[$table]->ENGINE ?? '' ) ) !== 'INNODB' ) return new WP_Error( 'gml_manual_storage', 'Manual protection changes require InnoDB source and queue tables. Existing protection was kept.' );
         $lock = GML_Atomic_Option_Lock::get( GML_Queue_Processor::LOCK_OPTION );
-        if ( $lock['token'] !== '' || $lock['expires'] > 0 || GML_Manual_Translation::pending_id() ) return new WP_Error( 'gml_manual_busy', 'An active or abandoned worker/manual AI request must finish or recover before changing protection.' );
+        if ( $lock['token'] !== '' || $lock['expires'] > 0 ) return new WP_Error( 'gml_manual_busy', 'An active or abandoned worker/manual AI request must finish or recover before changing protection.' );
         $token = GML_Atomic_Option_Lock::acquire( GML_Queue_Processor::LOCK_OPTION, 180 );
-        return $token !== '' ? $token : new WP_Error( 'gml_manual_busy', 'A worker started. Retry after it finishes.' );
+        if ( $token === '' ) return new WP_Error( 'gml_manual_busy', 'A worker started. Retry after it finishes.' );
+        // Another request can accept a job between the first check and lease acquisition.
+        // Read the database under our lease, never the request-local option cache.
+        $pending = GML_Manual_Translation::pending_id_from_storage();
+        if ( is_wp_error( $pending ) || $pending ) {
+            GML_Atomic_Option_Lock::release( GML_Queue_Processor::LOCK_OPTION, $token );
+            return is_wp_error( $pending )
+                ? new WP_Error( 'gml_manual_storage', 'The current explicit AI request could not be read safely. Protection was not changed.' )
+                : new WP_Error( 'gml_manual_busy', 'An accepted manual AI request must finish before changing protection.' );
+        }
+        return $token;
     }
 
     private static function lock_boundary( $token ) {

@@ -1,5 +1,11 @@
 # GML Translation Core
 
+## 0.9.33 Manual request/lease handoff review (2026-12-11)
+
+Recheck accepted explicit AI work from storage after acquiring the existing provider lease, for both manual-publication changes and worker slices. Refuse unreadable state without changing protection or queue rows, and yield a normal worker before it can complete a newly accepted explicit validation row as an ordinary cache hit. A legacy explicit request already blocked by publication protection now exits with a local reason, allowing existing ordinary work and the protected workflow to continue. Queue attempts/priority, translations, protection scope, source fingerprints and index gates remain unchanged.
+
+No schema, new queue, new lease, provider retry or automatic release is introduced. See [the reviewed handoff contract and regression fixtures](docs/manual-publishing-review-0.9.33.txt). Product-side failure feedback keeps a bounded escaped copy of submitted human text without auto-filling a changed guard or overwriting stored translations.
+
 ## 0.9.32 Manual publishing preparation (review candidate, 2026-12-11)
 
 Prepare an exact human translation before publishing its source while global AI stays enabled. Reuse the existing missing-only TM mutation, worker lease, manifest transaction, retry selectors and provider boundary. New preparations explicitly choose declared/new assets or full-page protection; existing scope-less local.2 preparations remain full-page. Bound shared-write review to the declared text, separate storage errors from real limits, retain observed identities and reject incomplete or concurrent finish attempts using the locking read's current value. Current-generation live references and unfinished queue tuples remain required; source-content confirmation does not change global fingerprint or index policy.

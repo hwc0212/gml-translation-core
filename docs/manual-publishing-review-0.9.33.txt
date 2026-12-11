@@ -1,0 +1,22 @@
+Manual publication review — Core 0.9.33
+2026-12-11
+
+Confirmed pre-fix behavior in the local.3 installed package
+A WordPress request can retain an absent gml_manual_translation_job in its option cache while another PHP request accepts a native explicit AI job. The old publication boundary checked this state before acquiring its lease. Native Prepare could then create a guard despite accepted work; an overlapping protected job stayed waiting, ordinary work was not selected, and Finish reported busy. A separate cached Finish could miss newly accepted work. No real provider call occurred in these probes; this is a proven local lifecycle defect, not proof of a production charge or permanent database deadlock.
+
+A normal worker had another handoff window: a native request accepted between its initial guard and lease acquisition could have its queue row completed as an ordinary stored-TM hit. The next worker then waited on a row no longer pending rather than honoring the explicit validation. The worker already refreshed option caches in its request guard; this review does not claim that protection was absent. The missing check was after lease acquisition, before queue mutations.
+
+Minimal changes
+- Read the existing explicit job directly from storage under the acquired lease. Unreadable or incomplete active metadata fails closed; expired work is observed without deleting or rewriting its history.
+- Reuse the existing worker heartbeat after acquiring the lease, verify the pending mode before recovery/selection, and do not write manual waiting state if that handoff was not verified.
+- Reject an existing explicit job locally when its identity is protected. Retain the guard and queue rows, do not reset attempts/priority, and do not submit a provider request or add a parallel scheduler. Ordinary crashed-processing recovery retains its prior behavior.
+- The GML Translate administration adapter adds a bounded, escaped, copy-only recovery display for a failed Fill. It never auto-fills a changed source/guard or replaces another editor's stored row.
+
+Tests
+Existing database/manual-publish common fixtures and the provider mock are reused. New review.php cases cover warm caches, an actual second PHP request accepting work during the lease handoff, failed/malformed job reads, expired state, a legacy persisted overlap, four simultaneously started workers, four same-snapshot human writers, late callbacks after Finish, and failed forms including another editor, escaped markup and a replacement guard. All expected source and translations are synthetic; real external providers, mail and production data are forbidden. The consuming Translate PR carries the actual candidate results and screenshots; do not infer production acceptance from fixture coverage.
+
+Preserved boundaries
+The 0.9.32 declared/new-assets and full-page policies, legacy scope-less full-page preservation, current-generation requirements, missing-only TM writes, hashes, source revisions, public noindex/hreflang gates, lease fencing, source/shared impact CAS and bounded counts are retained. Global AI configuration stays enabled in the normal tests; unrelated work uses a positive mock control. Corrupt/unreadable protection or explicit-job state may stop automatic work conservatively, without changing the global switches. This is not a force-recovery mechanism.
+
+Cache and rollout
+Normal source/manual writes retain internal namespace rotation, readiness/review invalidation and the external resource outbox. Terminating a protected explicit request changes its request status only, not translation content or queue attempt/priority. No universal atomic rollback of source, shared TM, readiness and external caches is promised. Do not delete the guard or downgrade to bypass it. No production operation, model call, merge, tag or release is part of this review.

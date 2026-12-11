@@ -208,6 +208,11 @@ if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
         run_scenario php "$ROOT/manual-publish/refinement.php" "$refinement_case"
         expected_scenarios=$((expected_scenarios + 1))
     done
+    for review_case in cached-job-prepare job-between-check-and-lease cached-job-finish worker-job-between-check-and-lease worker-pending-read-error worker-pending-malformed pending-read-error pending-read-error-finish pending-malformed expired-pending legacy-pending-recovery four-language-workers four-language-fill fill-form-conflict fill-form-other-editor fill-form-escape fill-form-new-guard prepare-form-context prepare-form-other-guard; do
+        rm -f "$GML_MANUAL_TEST_BARRIERS"/*
+        run_scenario php "$ROOT/manual-publish/review.php" "$review_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
     rm -r "$GML_MANUAL_TEST_BARRIERS"
     unset GML_MANUAL_TEST_BARRIERS
 fi

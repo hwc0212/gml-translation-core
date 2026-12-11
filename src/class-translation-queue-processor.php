@@ -235,9 +235,18 @@ abstract class GML_Translation_Queue_Processor {
             return;
         }
         $this->slice_token=$lock_token;
+        $manual_state_verified = false;
         register_shutdown_function( [ static::class, 'release_process_lock' ], $lock_token );
 
         try {
+            // A manual request can be accepted after the initial guard but before
+            // this lease. Do not complete its row as ordinary cached-TM work.
+            $pending = GML_Manual_Translation::pending_id_from_storage();
+            if ( is_wp_error( $pending ) ) { $this->slice['exit_reason'] = 'manual_state_unavailable'; return; }
+            if ( $pending !== $manual_id ) { $this->slice['exit_reason'] = 'manual_preemption'; return; }
+            $guard = $this->request_guard();
+            if ( $guard !== '' ) { $this->slice['exit_reason'] = $guard; return; }
+            $manual_state_verified = true;
             // Only the current lease owner may recover work left by a crashed worker.
             if ( ! static::recover_processing_rows( $lock_token, $wpdb, $queue_table ) ) return;
             if ( $manual_id ) {
@@ -246,6 +255,13 @@ abstract class GML_Translation_Queue_Processor {
                 if (!$snapshot || !hash_equals((string)($job['snapshot']??''),GML_Manual_Translation::token($snapshot))
                     || !in_array($snapshot['queue']['target_lang'],GML_Language_Utils::enabled_local_target_codes(),true)) {
                     GML_Manual_Translation::set_state($manual_id,'failed',['error'=>'source_conflict']);
+                    return;
+                }
+                if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ] ) ) {
+                    // A legacy/racing explicit job must not wait on protection that it
+                    // prevents the administrator from finishing. Keep its queue row intact.
+                    GML_Manual_Translation::set_state( $manual_id, 'failed', [ 'error' => 'manual_publish_protected' ] );
+                    $this->slice['exit_reason'] = 'manual_publish_protected';
                     return;
                 }
             }
@@ -526,7 +542,7 @@ abstract class GML_Translation_Queue_Processor {
                 }
             }
         } finally {
-            if ($manual_id && GML_Manual_Translation::pending_id()===$manual_id) {
+            if ($manual_id && $manual_state_verified && GML_Manual_Translation::pending_id()===$manual_id) {
                 $row=$wpdb->get_row($wpdb->prepare("SELECT status,error_message FROM $queue_table WHERE id=%d",$manual_id));
                 $terminal=$row && $row->status==='failed';
                 GML_Manual_Translation::set_state($manual_id,$terminal?'failed':'waiting',['error'=>$row->error_message??'']);

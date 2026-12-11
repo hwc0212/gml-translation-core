@@ -52,6 +52,20 @@ final class GML_Manual_Translation {
         $job=self::job();
         return in_array($job['state']??'',['accepted','generating','waiting'],true) && ($job['expires']??0)>time() ? (int)($job['id']??0) : 0;
     }
+    /** Read accepted work after acquiring the provider lease; request caches may be stale. */
+    public static function pending_id_from_storage() {
+        global $wpdb;
+        $raw = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", self::JOB ) );
+        if ( $wpdb->last_error !== '' ) return new WP_Error( 'manual_job_read', 'The current explicit AI request could not be read safely.' );
+        if ( $raw === null ) return 0;
+        $job = @unserialize( $raw, [ 'allowed_classes' => false ] );
+        if ( ! is_array( $job ) ) return new WP_Error( 'manual_job_read', 'The current explicit AI request metadata is unreadable.' );
+        if ( ! in_array( $job['state'] ?? '', [ 'accepted', 'generating', 'waiting' ], true ) ) return 0;
+        if ( ! is_numeric( $job['id'] ?? null ) || ! is_numeric( $job['expires'] ?? null ) || (int) $job['id'] < 1 ) {
+            return new WP_Error( 'manual_job_read', 'The current explicit AI request metadata is incomplete.' );
+        }
+        return (int) $job['expires'] > time() ? (int) $job['id'] : 0;
+    }
     public static function request($id,$expected) {
         if(!current_user_can('manage_options')) return new WP_Error('forbidden','Permission denied.');
         if(!GML_Translation_State::multilingual_enabled() || !GML_Translation_State::ai_available()) return new WP_Error('ai_disabled','AI translation is disabled or its key is unavailable.');
