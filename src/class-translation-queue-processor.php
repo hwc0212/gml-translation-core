@@ -18,8 +18,11 @@ require_once __DIR__ . '/class-translation-text.php';
 require_once __DIR__ . '/class-atomic-option-lock.php';
 require_once __DIR__ . '/class-translation-activity.php';
 require_once __DIR__ . '/class-translation-budget.php';
+require_once __DIR__ . '/class-manual-publish.php';
 
 abstract class GML_Translation_Queue_Processor {
+
+    private $manual_publish_hashes = [];
 
     const TEXT_DOMAIN = 'gml-translate';
     const CRON_HOOK = 'gml_process_queue';
@@ -146,6 +149,7 @@ abstract class GML_Translation_Queue_Processor {
         if (!$this->slice_manual && GML_Manual_Translation::pending_id()) return 'manual_preemption';
         if ($this->slice_language !== '' && !in_array($this->slice_language,GML_Translation_Queue_Scope::enabled_languages(),true)) return 'language_disabled';
         if ($this->slice_scope !== '' && !hash_equals($this->slice_scope,$this->scope_fingerprint())) return 'scope_changed';
+        if ( $this->manual_publish_hashes && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) return 'manual_publish_protected';
         return '';
     }
 
@@ -202,6 +206,7 @@ abstract class GML_Translation_Queue_Processor {
         $this->slice_manual=$manual_id;
         $this->slice_token='';
         $this->slice_language=''; $this->slice_scope='';
+        $this->manual_publish_hashes=[];
         $guard=$this->request_guard();
         if ($guard!=='') { $this->slice['exit_reason']=$guard; return; }
         if ($manual_id && !GML_Translation_State::multilingual_enabled()) return;
@@ -230,9 +235,18 @@ abstract class GML_Translation_Queue_Processor {
             return;
         }
         $this->slice_token=$lock_token;
+        $manual_state_verified = false;
         register_shutdown_function( [ static::class, 'release_process_lock' ], $lock_token );
 
         try {
+            // A manual request can be accepted after the initial guard but before
+            // this lease. Do not complete its row as ordinary cached-TM work.
+            $pending = GML_Manual_Translation::pending_id_from_storage();
+            if ( is_wp_error( $pending ) ) { $this->slice['exit_reason'] = 'manual_state_unavailable'; return; }
+            if ( $pending !== $manual_id ) { $this->slice['exit_reason'] = 'manual_preemption'; return; }
+            $guard = $this->request_guard();
+            if ( $guard !== '' ) { $this->slice['exit_reason'] = $guard; return; }
+            $manual_state_verified = true;
             // Only the current lease owner may recover work left by a crashed worker.
             if ( ! static::recover_processing_rows( $lock_token, $wpdb, $queue_table ) ) return;
             if ( $manual_id ) {
@@ -241,6 +255,13 @@ abstract class GML_Translation_Queue_Processor {
                 if (!$snapshot || !hash_equals((string)($job['snapshot']??''),GML_Manual_Translation::token($snapshot))
                     || !in_array($snapshot['queue']['target_lang'],GML_Language_Utils::enabled_local_target_codes(),true)) {
                     GML_Manual_Translation::set_state($manual_id,'failed',['error'=>'source_conflict']);
+                    return;
+                }
+                if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ] ) ) {
+                    // A legacy/racing explicit job must not wait on protection that it
+                    // prevents the administrator from finishing. Keep its queue row intact.
+                    GML_Manual_Translation::set_state( $manual_id, 'failed', [ 'error' => 'manual_publish_protected' ] );
+                    $this->slice['exit_reason'] = 'manual_publish_protected';
                     return;
                 }
             }
@@ -264,7 +285,7 @@ abstract class GML_Translation_Queue_Processor {
             }
             if ( $manual_id ) $scopes = [ 'id=' . (int)$manual_id ];
             if ( ! $scopes ) return;
-            $scope_sql = ' AND (' . implode( ' OR ', $scopes ) . ')';
+            $scope_sql = ' AND (' . implode( ' OR ', $scopes ) . ')' . GML_Manual_Publish::exclusion_sql( 'q' );
             $limit      = (int) static::BATCH_SIZE;
             $query      = "SELECT q.* FROM $queue_table q
                  WHERE status = 'pending' AND attempts < 3
@@ -384,6 +405,12 @@ abstract class GML_Translation_Queue_Processor {
                 return;
             }
 
+            $this->manual_publish_hashes = array_map( static function( $item ) { return $item->source_hash; }, $items );
+            if ( GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) {
+                $this->release_processing_items( $wpdb, $queue_table, $ids );
+                $this->slice['exit_reason'] = 'manual_publish_protected';
+                return;
+            }
             $texts      = array_map( static function( $item ) { return (string) $item->source_text; }, $items );
             $source     = (string) $first->source_lang;
             $target     = (string) $first->target_lang;
@@ -515,7 +542,7 @@ abstract class GML_Translation_Queue_Processor {
                 }
             }
         } finally {
-            if ($manual_id && GML_Manual_Translation::pending_id()===$manual_id) {
+            if ($manual_id && $manual_state_verified && GML_Manual_Translation::pending_id()===$manual_id) {
                 $row=$wpdb->get_row($wpdb->prepare("SELECT status,error_message FROM $queue_table WHERE id=%d",$manual_id));
                 $terminal=$row && $row->status==='failed';
                 GML_Manual_Translation::set_state($manual_id,$terminal?'failed':'waiting',['error'=>$row->error_message??'']);
@@ -720,7 +747,7 @@ abstract class GML_Translation_Queue_Processor {
         $current_scope = class_exists( 'GML_Translation_Readiness' )
             ? GML_Translation_Readiness::current_queue_scope_sql( 'q' )
             : '';
-        $current_scope = $current_scope !== '' ? ' AND ' . $current_scope : '';
+        $current_scope = ( $current_scope !== '' ? ' AND ' . $current_scope : '' ) . GML_Manual_Publish::exclusion_sql( 'q' );
         $ids   = $wpdb->get_col( $wpdb->prepare(
             "SELECT q.id FROM $table q WHERE q.status = 'failed' AND q.target_lang = %s$current_scope
              ORDER BY priority DESC, created_at ASC LIMIT %d",

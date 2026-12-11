@@ -29,6 +29,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
 	const MAX_PROMPT_BYTES  = 262144;
 	const MAX_OUTPUT_BYTES  = 60000;
 
+    private $manual_publish_hashes = [];
     private $engine;
     private $api_key;
     private $credential_error;
@@ -113,6 +114,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
 			return [ 'ok' => false, 'text' => '', 'error' => $this->last_error ];
 		}
 
+        if ( $this->manual_publish_hashes && class_exists( 'GML_Manual_Publish' ) && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) throw new GML_Translation_Worker_Yield( 'manual_publish_protected' );
         GML_Translation_Budget::reserve_worker_request(strlen($system)+strlen($prompt), (int)($request['max_tokens']??4096));
         try {
             $response = $this->call_api(
@@ -207,6 +209,8 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
             throw new InvalidArgumentException( 'Translation batch exceeds the 30-item safety limit.' );
         }
         $texts       = array_values( array_map( 'strval', $texts ) );
+        $protected_hashes = array_map( 'md5', $texts );
+        if ( class_exists( 'GML_Manual_Publish' ) && GML_Manual_Publish::blocked_hashes( $protected_hashes ) ) throw new GML_Translation_Worker_Yield( 'manual_publish_protected' );
         $unique      = [];
         $unique_map  = [];
         $positions   = [];
@@ -222,6 +226,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
         if ( strlen( implode( "\n", $unique ) ) > self::MAX_PROMPT_BYTES - 256 ) {
             $this->translation_failure( 'request_too_large', 'Translation source exceeds the request safety limit.' );
         }
+        $this->manual_publish_hashes = $protected_hashes;
         $this->request_metrics = [];
         $this->recovery_started = false;
         $this->translation_deadline = microtime( true ) + GML_Translation_Budget::MAX_SECONDS;
@@ -244,6 +249,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
             throw $exception;
         } finally {
             $this->translation_deadline = 0;
+            $this->manual_publish_hashes = [];
         }
         return array_map( static function( $position ) use ( $translated ) {
             return $translated[ $position ];

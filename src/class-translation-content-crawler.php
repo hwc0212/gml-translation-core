@@ -141,6 +141,7 @@ class GML_Translation_Content_Crawler {
 						if ( $html !== '' ) {
 							if ( ! static::renew_lock( $lock_token ) ) return;
 							$parsed = $parser->parse( $html );
+                            $parsed['resource'] = GML_Resource_Identity::for_post( $post_id );
 							foreach ( $targets as $target ) {
 								if ( ! static::renew_lock( $lock_token ) ) return;
 								$translator->discover( $parsed, $target );

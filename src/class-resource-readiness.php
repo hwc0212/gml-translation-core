@@ -24,12 +24,17 @@ final class GML_Resource_Readiness {
         return true;
     }
 
-    public static function schedule_rebuild() {
+    public static function schedule_rebuild( $not_before = null ) {
         self::ensure_recovery_schedule();
-        if ( ! wp_next_scheduled( self::REBUILD_HOOK, [ 'drain' ] ) ) {
-            return false !== wp_schedule_single_event( time() + 5, self::REBUILD_HOOK, [ 'drain' ] );
-        }
-        return true;
+        $when = max( time() + 5, (int) $not_before );
+        $next = wp_next_scheduled( self::REBUILD_HOOK, [ 'drain' ] );
+        if ( $next && $next <= $when ) return true;
+        // New work may arrive before a lease-expiry retry. Keep one existing
+        // drain event and never postpone an already-due event.
+        if ( $next && false === wp_unschedule_event( $next, self::REBUILD_HOOK, [ 'drain' ] ) ) return false;
+        $saved = false !== wp_schedule_single_event( $when, self::REBUILD_HOOK, [ 'drain' ] );
+        if ( ! $saved && $next ) wp_schedule_single_event( $next, self::REBUILD_HOOK, [ 'drain' ] );
+        return $saved;
     }
 
     public static function get_status( $subject, $lang ) {
@@ -117,69 +122,76 @@ final class GML_Resource_Readiness {
         $index = $wpdb->prefix . 'gml_index';
         $ids = implode( ',', $resource_ids );
         $manifest_rows = $wpdb->get_results( "SELECT * FROM $manifests WHERE id IN ($ids)" );
-        $fingerprint_snapshots = [];
-        foreach ( (array) $manifest_rows as $manifest ) {
-            foreach ( $languages as $lang ) {
-                $lang = class_exists( 'GML_Language_Utils' ) ? GML_Language_Utils::normalize_code( $lang ) : sanitize_key( $lang );
-                if ( $lang !== '' ) $fingerprint_snapshots[] = [
-                    'resource_id' => (int) $manifest->id,
-                    'manifest_generation' => (int) $manifest->manifest_generation,
-                    'target_lang' => $lang,
-                ];
-            }
-        }
-        $fingerprints = self::translation_fingerprints( $fingerprint_snapshots, $source );
         $written = 0;
         foreach ( (array) $manifest_rows as $manifest ) {
             foreach ( $languages as $lang ) {
                 $lang = class_exists( 'GML_Language_Utils' ) ? GML_Language_Utils::normalize_code( $lang ) : sanitize_key( $lang );
                 if ( $lang === '' ) continue;
-                if ( $lang === $source ) {
-                    $translated = (int) $manifest->required_count;
-                    $critical_missing = 0;
-                    $status = self::evaluate_manifest_row( $manifest ) === 'complete' ? 'complete' : self::evaluate_manifest_row( $manifest );
-                } elseif ( class_exists( 'GML_Language_Utils' ) && GML_Language_Utils::is_external_language( $lang ) ) {
-                    $translated = 0;
-                    $critical_missing = (int) $manifest->critical_count;
-                    $status = 'external_unverified';
-                } elseif ( $manifest->discovery_state !== 'complete' || (int) $manifest->global_generation !== self::global_generation() ) {
-                    $translated = 0;
-                    $critical_missing = (int) $manifest->critical_count;
-                    $status = self::evaluate_manifest_row( $manifest );
-                } else {
-                    $counts = $wpdb->get_row( $wpdb->prepare(
-                        "SELECT COUNT(DISTINCT CASE WHEN i.id IS NOT NULL THEN s.source_hash END) AS translated_count,
-                                SUM(CASE WHEN s.critical=1 AND i.id IS NULL THEN 1 ELSE 0 END) AS critical_missing
-                         FROM $relations s LEFT JOIN $index i ON i.source_hash=s.source_hash AND i.source_lang=%s AND i.target_lang=%s AND i.status IN ('auto','manual')
-                         WHERE s.resource_id=%d AND s.manifest_generation=%d",
-                        $source, $lang, (int) $manifest->id, (int) $manifest->manifest_generation
-                    ) );
-                    $translated = (int) ( $counts->translated_count ?? 0 );
-                    $critical_missing = (int) ( $counts->critical_missing ?? 0 );
-                    $required = (int) $manifest->required_count;
-                    $status = $critical_missing === 0 && ( $required === 0 || $translated / $required >= self::COMPLETE_RATIO ) ? 'complete' : 'incomplete';
-                }
-                $translation_fingerprint = (string) ( $fingerprints[ (int) $manifest->id ][ (int) $manifest->manifest_generation ][ $lang ] ?? '' );
-                if ( $lang !== $source && $status === 'complete' && $translation_fingerprint === '' ) $status = 'stale';
-                $data = [
-                    'resource_id' => (int) $manifest->id, 'target_lang' => $lang,
-                    'manifest_generation' => (int) $manifest->manifest_generation,
-                    'global_generation' => (int) $manifest->global_generation,
-                    'required_count' => (int) $manifest->required_count, 'translated_count' => $translated,
-                    'critical_missing_count' => $critical_missing, 'status' => $status,
-                    'translation_fingerprint' => $translation_fingerprint,
-                    'calculated_at' => current_time( 'mysql' ),
-                ];
                 if ( false === $wpdb->query( 'START TRANSACTION' ) ) return $written;
                 try {
+                    $current_manifest = $wpdb->get_row( $wpdb->prepare(
+                        "SELECT * FROM $manifests WHERE id=%d FOR UPDATE", $manifest->id
+                    ) );
+                    if ( $wpdb->last_error !== '' || GML_Resource_Manifest_Store::snapshot_version( $current_manifest ) !== GML_Resource_Manifest_Store::snapshot_version( $manifest ) ) {
+                        $wpdb->query( 'ROLLBACK' );
+                        return $written;
+                    }
                     $old = $wpdb->get_row( $wpdb->prepare("SELECT * FROM $readiness WHERE resource_id=%d AND target_lang=%s FOR UPDATE", $manifest->id, $lang), ARRAY_A );
+                    if ( $wpdb->last_error !== '' ) throw new RuntimeException( 'readiness_lock_failed' );
+                    // The first consistent read starts after the locking reads.
+                    // Counts and fingerprint must describe the same committed TM.
+                    $fingerprints = self::translation_fingerprints( [ [
+                        'resource_id' => (int) $manifest->id,
+                        'manifest_generation' => (int) $manifest->manifest_generation,
+                        'target_lang' => $lang,
+                    ] ], $source );
+                    if ( ! isset( $fingerprints[ (int) $manifest->id ][ (int) $manifest->manifest_generation ][ $lang ] ) ) {
+                        throw new RuntimeException( 'readiness_fingerprint_failed' );
+                    }
+                    if ( $lang === $source ) {
+                        $translated = (int) $manifest->required_count;
+                        $critical_missing = 0;
+                        $status = self::evaluate_manifest_row( $manifest ) === 'complete' ? 'complete' : self::evaluate_manifest_row( $manifest );
+                    } elseif ( class_exists( 'GML_Language_Utils' ) && GML_Language_Utils::is_external_language( $lang ) ) {
+                        $translated = 0;
+                        $critical_missing = (int) $manifest->critical_count;
+                        $status = 'external_unverified';
+                    } elseif ( $manifest->discovery_state !== 'complete' || (int) $manifest->global_generation !== self::global_generation() ) {
+                        $translated = 0;
+                        $critical_missing = (int) $manifest->critical_count;
+                        $status = self::evaluate_manifest_row( $manifest );
+                    } else {
+                        $counts = $wpdb->get_row( $wpdb->prepare(
+                            "SELECT COUNT(DISTINCT CASE WHEN i.id IS NOT NULL THEN s.source_hash END) AS translated_count,
+                                    SUM(CASE WHEN s.critical=1 AND i.id IS NULL THEN 1 ELSE 0 END) AS critical_missing
+                             FROM $relations s LEFT JOIN $index i ON i.source_hash=s.source_hash AND i.source_lang=%s AND i.target_lang=%s AND i.status IN ('auto','manual')
+                             WHERE s.resource_id=%d AND s.manifest_generation=%d",
+                            $source, $lang, (int) $manifest->id, (int) $manifest->manifest_generation
+                        ) );
+                        if ( $wpdb->last_error !== '' || ! $counts ) throw new RuntimeException( 'readiness_count_failed' );
+                        $translated = (int) ( $counts->translated_count ?? 0 );
+                        $critical_missing = (int) ( $counts->critical_missing ?? 0 );
+                        $required = (int) $manifest->required_count;
+                        $status = $critical_missing === 0 && ( $required === 0 || $translated / $required >= self::COMPLETE_RATIO ) ? 'complete' : 'incomplete';
+                    }
+                    $translation_fingerprint = (string) ( $fingerprints[ (int) $manifest->id ][ (int) $manifest->manifest_generation ][ $lang ] ?? '' );
+                    if ( $lang !== $source && $status === 'complete' && $translation_fingerprint === '' ) $status = 'stale';
+                    $data = [
+                        'resource_id' => (int) $manifest->id, 'target_lang' => $lang,
+                        'manifest_generation' => (int) $manifest->manifest_generation,
+                        'global_generation' => (int) $manifest->global_generation,
+                        'required_count' => (int) $manifest->required_count, 'translated_count' => $translated,
+                        'critical_missing_count' => $critical_missing, 'status' => $status,
+                        'translation_fingerprint' => $translation_fingerprint,
+                        'calculated_at' => current_time( 'mysql' ),
+                    ];
                     $changed = ! $old;
                     foreach ( $data as $key => $value ) {
                         if ( $key !== 'calculated_at' && (string) ( $old[$key] ?? '' ) !== (string) $value ) $changed = true;
                     }
                     if ( false === $wpdb->replace( $readiness, $data ) ) throw new RuntimeException('readiness_save_failed');
                     if ( $changed && ! GML_Page_Cache::invalidate_resources( [ (int) $manifest->id ] ) ) throw new RuntimeException('cluster_invalidation_failed');
-                    if ( false === $wpdb->query('COMMIT') ) throw new RuntimeException('readiness_commit_failed');
+                    if ( false === GML_Page_Cache::commit() ) throw new RuntimeException('readiness_commit_failed');
                     $written++;
                 } catch ( Throwable $error ) {
                     $wpdb->query('ROLLBACK');
@@ -188,6 +200,11 @@ final class GML_Resource_Readiness {
             }
         }
         return $written;
+    }
+
+    /** Manifest discovery may acknowledge only a full configured snapshot. */
+    public static function refresh_manifest_snapshot( $resource_id ) {
+        return self::recalculate_resources( [ (int) $resource_id ] ) === count( self::configured_languages() );
     }
 
     /** Fail closed for every current resource related to a changed TM hash. */
@@ -278,13 +295,20 @@ final class GML_Resource_Readiness {
             foreach ( $by_language as $target_lang => $hashes ) {
                 $hashes = array_values( array_unique( $hashes ) );
                 $placeholders = implode( ',', array_fill( 0, count( $hashes ), '%s' ) );
-                $query_args = array_merge( [ current_time( 'mysql' ), $target_lang ], $hashes );
+                $query_args = array_merge( $hashes, [ $target_lang ], $hashes, [ current_time( 'mysql' ) ] );
+                // Materialize hash-related IDs before locking M -> R -> S.
+                // A language-index scan can lock unrelated secondary ranges,
+                // then deadlock with readiness REPLACE under the primary lock.
                 $changed = $wpdb->query( $wpdb->prepare(
-                    "UPDATE $readiness r
-                     INNER JOIN $relations s ON s.resource_id=r.resource_id
-                     INNER JOIN $manifests m ON m.id=s.resource_id AND m.manifest_generation=s.manifest_generation
-                     SET r.status='stale',r.calculated_at=%s
-                     WHERE r.target_lang=%s AND s.source_hash IN ($placeholders)",
+                    "UPDATE (SELECT DISTINCT resource_id FROM $relations FORCE INDEX (source_hash)
+                             WHERE source_hash IN ($placeholders) ORDER BY resource_id) affected
+                     STRAIGHT_JOIN $manifests m ON m.id=affected.resource_id
+                     STRAIGHT_JOIN $readiness r FORCE INDEX (resource_language)
+                         ON r.resource_id=m.id AND r.target_lang=%s
+                     STRAIGHT_JOIN $relations s FORCE INDEX (resource_hash)
+                         ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
+                         AND s.source_hash IN ($placeholders)
+                     SET r.status='stale',r.calculated_at=%s",
                     $query_args
                 ) );
                 if ( $changed === false ) throw new RuntimeException( 'readiness_invalidation_failed' );
@@ -298,7 +322,7 @@ final class GML_Resource_Readiness {
             if ( $normalized && ( ! GML_Page_Cache::invalidate_translation_clusters( array_values( array_unique( array_column( $normalized, 'source_hash' ) ) ) ) || ! GML_Page_Cache::force_invalidate() ) ) {
                 throw new RuntimeException( 'cluster_invalidation_failed' );
             }
-            if ( false === $wpdb->query( 'COMMIT' ) ) throw new RuntimeException( 'translation_commit_failed' );
+            if ( false === GML_Page_Cache::commit() ) throw new RuntimeException( 'translation_commit_failed' );
         } catch ( Throwable $error ) {
             $wpdb->query( 'ROLLBACK' );
             return false;
@@ -318,7 +342,11 @@ final class GML_Resource_Readiness {
         unset( $mode );
         if ( ! GML_Resource_Manifest_Store::tables_ready() ) return 0;
         $token = GML_Atomic_Option_Lock::acquire( self::REBUILD_LOCK, self::CLAIM_TTL );
-        if ( $token === '' ) return 0;
+        if ( $token === '' ) {
+            $owner = GML_Atomic_Option_Lock::get( self::REBUILD_LOCK );
+            self::schedule_rebuild( (int) $owner['expires'] + 1 );
+            return 0;
+        }
         try {
             $ids = self::find_rebuild_candidates();
             if ( ! $ids ) return 0;
@@ -337,22 +365,56 @@ final class GML_Resource_Readiness {
             return $written;
         } finally {
             GML_Atomic_Option_Lock::release( self::REBUILD_LOCK, $token );
+            // A competing Cron may have consumed our pre-claim wakeup. Inspect
+            // durable rows AFTER release (which also evicts stale option reads).
+            self::schedule_pending_rebuild();
         }
+    }
+
+    /** Reuse the same drain for current work, or the earliest abandoned claim. */
+    private static function schedule_pending_rebuild() {
+        global $wpdb;
+        $readiness = GML_Resource_Manifest_Store::readiness_table();
+        $manifests = GML_Resource_Manifest_Store::manifest_table();
+        $global = self::global_generation();
+        $row = $wpdb->get_row( $wpdb->prepare(
+            "(SELECT 'stale' AS status,NULL AS claimed_at FROM $readiness r USE INDEX (status_id)
+              INNER JOIN $manifests m ON m.id=r.resource_id
+              WHERE r.status='stale' AND m.discovery_state='complete' AND m.global_generation=%d LIMIT 1)
+             UNION ALL
+             (SELECT 'rebuilding' AS status,MIN(r.calculated_at) AS claimed_at FROM $readiness r USE INDEX (status_id)
+              INNER JOIN $manifests m ON m.id=r.resource_id
+              WHERE r.status='rebuilding' AND m.discovery_state='complete' AND m.global_generation=%d
+              HAVING claimed_at IS NOT NULL) LIMIT 1", $global, $global
+        ) );
+        // Failed diagnostics must not create a five-second polling loop.
+        // Durable rows remain protected by the existing hourly recovery.
+        if ( $wpdb->last_error !== '' ) return false;
+        if ( ! $row ) return true;
+        if ( $row->status === 'stale' ) return self::schedule_rebuild();
+        // calculated_at is WordPress-local SQL time; lease tokens use Unix UTC.
+        try { $claimed = new DateTimeImmutable( $row->claimed_at, wp_timezone() ); }
+        catch ( Throwable $error ) { return false; }
+        return self::schedule_rebuild( $claimed->getTimestamp() + self::CLAIM_TTL + 1 );
     }
 
     private static function find_rebuild_candidates() {
         global $wpdb;
         $readiness = GML_Resource_Manifest_Store::readiness_table();
+        $manifests = GML_Resource_Manifest_Store::manifest_table();
+        $global = self::global_generation();
         $ids = array_map( 'intval', (array) $wpdb->get_col( $wpdb->prepare(
-            "SELECT id FROM $readiness USE INDEX (status_id) WHERE status='stale' ORDER BY id ASC LIMIT %d",
-            self::REBUILD_BATCH
+            "SELECT r.id FROM $readiness r USE INDEX (status_id) INNER JOIN $manifests m ON m.id=r.resource_id
+             WHERE r.status='stale' AND m.discovery_state='complete' AND m.global_generation=%d ORDER BY r.id ASC LIMIT %d",
+            $global, self::REBUILD_BATCH
         ) ) );
         $remaining = self::REBUILD_BATCH - count( $ids );
         if ( $remaining < 1 ) return $ids;
         $cutoff = date( 'Y-m-d H:i:s', current_time( 'timestamp' ) - self::CLAIM_TTL );
         $expired = array_map( 'intval', (array) $wpdb->get_col( $wpdb->prepare(
-            "SELECT id FROM $readiness USE INDEX (status_id) WHERE status='rebuilding' AND calculated_at<=%s ORDER BY id ASC LIMIT %d",
-            $cutoff, $remaining
+            "SELECT r.id FROM $readiness r USE INDEX (status_id) INNER JOIN $manifests m ON m.id=r.resource_id
+             WHERE r.status='rebuilding' AND r.calculated_at<=%s AND m.discovery_state='complete' AND m.global_generation=%d ORDER BY r.id ASC LIMIT %d",
+            $cutoff, $global, $remaining
         ) ) );
         return array_values( array_unique( array_merge( $ids, $expired ) ) );
     }
@@ -474,7 +536,7 @@ final class GML_Resource_Readiness {
             if ( false === $wpdb->query( 'START TRANSACTION' ) ) break;
             if ( false === $wpdb->query( $sql )
                 || ! GML_Page_Cache::invalidate_resources( array_column( $chunk, 'resource_id' ) )
-                || false === $wpdb->query( 'COMMIT' ) ) {
+                || false === GML_Page_Cache::commit() ) {
                 $wpdb->query( 'ROLLBACK' );
                 break;
             }
@@ -491,6 +553,21 @@ final class GML_Resource_Readiness {
         if ( (int) $row->readiness_manifest_generation !== (int) $row->manifest_generation
             || (int) $row->readiness_global_generation !== (int) $row->manifest_global_generation ) return 'stale';
         return (string) $row->status;
+    }
+
+    /** Stable diagnostic codes; never includes source or translated content. */
+    public static function explain_status_row( $row ) {
+        $reasons = [];
+        if ( ( $row->discovery_state ?? 'unknown' ) !== 'complete' ) $reasons[] = 'manifest_' . sanitize_key( $row->discovery_state ?? 'unknown' );
+        $global = (int) ( $row->manifest_global_generation ?? $row->global_generation ?? 0 );
+        if ( $global !== self::global_generation() ) $reasons[] = 'manifest_global_generation_mismatch';
+        if ( ! isset( $row->target_lang ) ) $reasons[] = 'readiness_missing';
+        else {
+            if ( (int) $row->readiness_manifest_generation !== (int) $row->manifest_generation ) $reasons[] = 'readiness_manifest_generation_mismatch';
+            if ( (int) $row->readiness_global_generation !== $global ) $reasons[] = 'readiness_global_generation_mismatch';
+            if ( ( $row->status ?? 'unknown' ) !== 'complete' ) $reasons[] = 'readiness_' . sanitize_key( $row->status ?? 'unknown' );
+        }
+        return $reasons;
     }
 
     /** Evaluate the discovery half of a manifest/readiness join row. */

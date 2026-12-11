@@ -22,6 +22,7 @@ class GML_Translation_Editor_Core {
 
     public function __construct() {
         add_action( 'wp_ajax_gml_get_translations',    [ $this, 'ajax_get_translations' ] );
+        add_action( 'wp_ajax_gml_translation_impact', [ $this, 'ajax_translation_impact' ] );
         add_action( 'wp_ajax_gml_save_translation',    [ $this, 'ajax_save_translation' ] );
         add_action( 'wp_ajax_gml_delete_translation',  [ $this, 'ajax_delete_translation' ] );
         add_action( 'wp_ajax_gml_retry_failed',        [ $this, 'ajax_retry_failed' ] );
@@ -79,6 +80,26 @@ class GML_Translation_Editor_Core {
         ] );
     }
 
+    public function ajax_translation_impact() {
+        check_ajax_referer( 'gml_editor_nonce', 'nonce' );
+        if ( ! current_user_can( 'manage_options' ) ) wp_send_json_error( 'Unauthorized' );
+        $snapshot = GML_Manual_Translation::editor_snapshot( (int) ( $_POST['id'] ?? 0 ) );
+        if ( ! $snapshot ) wp_send_json_error( __( 'Impact could not be read completely (limit 1000 stored references). No changes were made.', static::TEXT_DOMAIN ) );
+        wp_send_json_success( [
+            'edit_snapshot' => GML_Translation_Memory::edit_token( $snapshot['tm'] ),
+            'impact_snapshot' => GML_Manual_Translation::token( $snapshot ),
+            'resources' => $snapshot['resources'], 'source_text' => $snapshot['tm']['source_text'],
+            'target_lang' => $snapshot['tm']['target_lang'], 'context_type' => $snapshot['tm']['context_type'],
+            'scope' => __( 'All listed current stored references share this translation. Stale inventories may not describe live pages. Future or undiscovered references are not known. Saving or deleting invalidates related readiness and resource cache outbox and rotates the internal page-cache namespace; configured adapters may purge current/historical URLs. No AI translation is requested.', static::TEXT_DOMAIN ),
+        ] );
+    }
+
+    private function impact_guard( $id ) {
+        $expected = sanitize_text_field( wp_unslash( $_POST['impact_snapshot'] ?? '' ) );
+        if ( ( $_POST['shared_confirmation'] ?? '' ) !== '1' || ! preg_match( '/^[a-f0-9]{64}$/D', $expected ) ) wp_send_json_error( __( 'Review and confirm the shared translation impact before saving or deleting.', static::TEXT_DOMAIN ) );
+        return GML_Manual_Translation::editor_guard( $id, $expected );
+    }
+
     /**
      * Save a manual translation edit.
      */
@@ -107,7 +128,8 @@ class GML_Translation_Editor_Core {
         // Translation rows are plain text inserted into existing DOM text
         // nodes/attributes. Markup belongs to the source template.
         $expected=sanitize_text_field(wp_unslash($_POST['edit_snapshot']??''));
-        $saved = GML_Translation_Memory::update_reviewed( $id, $translated, $expected );
+        $guard = $this->impact_guard( $id );
+        $saved = GML_Translation_Memory::update_reviewed( $id, $translated, $expected, false, $guard );
         if ( false === $saved ) {
             wp_send_json_error( __( 'Translation changed or could not be saved. Refresh and review the current text.', static::TEXT_DOMAIN ) );
         }
@@ -147,7 +169,8 @@ class GML_Translation_Editor_Core {
             "SELECT source_hash, source_lang, target_lang FROM $table WHERE id = %d", $id
         ) );
 
-        $deleted = $row && $expected !== '' ? GML_Translation_Memory::delete_by_id( $id, $expected ) : false;
+        $guard = $this->impact_guard( $id );
+        $deleted = $row && $expected !== '' ? GML_Translation_Memory::delete_by_id( $id, $expected, $guard ) : false;
         if ( false === $deleted ) {
             wp_send_json_error( __( 'The source or translation changed. Refresh and review it again.', static::TEXT_DOMAIN ) );
         }

@@ -18,6 +18,59 @@ class GML_Page_Cache {
     const GENERATION_OPTION = 'gml_page_cache_generation';
     const CLUSTER_PREFIX = 'gml_cache_cluster_dirty_';
     const URL_PREFIX = 'gml_cache_cluster_urls_';
+    // Render-version metadata; never used as an independent work queue.
+    const EPOCH_PREFIX = 'gml_cache_cluster_epoch_';
+    private static $wakeup_suppressed = 0;
+
+    public static function without_wakeup( $operation ) {
+        self::$wakeup_suppressed++;
+        try { return call_user_func( $operation ); }
+        finally { self::$wakeup_suppressed--; }
+    }
+
+    /** Publish a wakeup only after the database has committed the outbox. */
+    public static function after_commit() {
+        global $wpdb;
+        if ( self::$wakeup_suppressed || ! GML_Resource_Manifest_Store::tables_ready() ) return;
+        $active = $wpdb->get_var( 'SELECT @@in_transaction' );
+        if ( $wpdb->last_error !== '' || (string) $active !== '0' ) return;
+        try {
+            if ( $wpdb->get_var( $wpdb->prepare( "SELECT option_id FROM {$wpdb->options} WHERE option_name LIKE %s LIMIT 1", $wpdb->esc_like( self::CLUSTER_PREFIX ) . '%' ) ) ) {
+                if ( false === GML_Resource_Cache_Worker::wake() ) error_log( 'GML cache wakeup not scheduled; durable outbox retained for recovery.' );
+            }
+        } catch ( Throwable $error ) {
+            // A scheduling extension must never turn a committed data mutation
+            // into an apparent rollback. The hourly recovery still owns work.
+            error_log( 'GML cache wakeup failed; durable outbox retained for recovery.' );
+        }
+    }
+
+    /** Preserve the existing commit result and transaction ownership. */
+    public static function commit() {
+        global $wpdb;
+        $result = $wpdb->query( 'COMMIT' );
+        if ( false !== $result ) self::after_commit();
+        return $result;
+    }
+
+    public static function epoch( $id ) {
+        global $wpdb;
+        $epoch = (string) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", self::EPOCH_PREFIX . absint( $id ) ) );
+        $epoch = explode( '|', $epoch )[0];
+        // rc.14 outboxes predate render metadata; their existing token is an
+        // adequate fence while pending. Do not mutate data from a public read.
+        // A rollback to an older host can leave an old epoch while that host
+        // advances only its dirty token. Pending work always wins this fence.
+        $dirty = (string) $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", self::CLUSTER_PREFIX . absint( $id ) ) );
+        if ( wp_is_uuid( $dirty ) ) $epoch = $dirty;
+        return $epoch;
+    }
+
+    public static function token_matches( $name, $token ) {
+        global $wpdb;
+        $current = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name ) );
+        return is_string( $current ) && hash_equals( $current, (string) $token );
+    }
 
     /** Exact local members, including ineligible targets whose cached HTML may survive. */
     public static function cluster_urls( GML_Resource_Identity $resource ) {
@@ -31,7 +84,9 @@ class GML_Page_Cache {
             $code = GML_Language_Utils::normalize_code( $language['code'] ?? '' );
             if ( $code !== '' ) $urls[] = GML_URL_Helper::get_language_url( $source, $code, $source_lang, $languages );
         }
-        return array_values( array_unique( array_filter( $urls ) ) );
+        $extra = apply_filters( 'gml_resource_cluster_extra_urls', [], $resource );
+        if ( is_array( $extra ) ) $urls = array_merge( $urls, $extra );
+        return array_values( array_unique( array_filter( $urls, static function( $url ) { return is_string( $url ) && $url !== ''; } ) ) );
     }
 
     /** Called inside the resource transaction; retain old URLs across slug/language changes. */
@@ -83,27 +138,31 @@ class GML_Page_Cache {
     private static function record_cluster_select( $where ) {
         global $wpdb;
         $table = GML_Resource_Manifest_Store::manifest_table();
-        return false !== $wpdb->query( $wpdb->prepare(
+        $token = wp_generate_uuid4();
+        $saved = false !== $wpdb->query( $wpdb->prepare(
             "INSERT INTO {$wpdb->options} (option_name,option_value,autoload)
-             SELECT CONCAT(%s,m.id),%s,'no' FROM $table m WHERE $where
+             SELECT CONCAT(p.prefix,m.id),IF(p.prefix=%s,%s,CONCAT(%s,'|',%d)),'no' FROM $table m
+             CROSS JOIN (SELECT %s AS prefix UNION ALL SELECT %s) p WHERE $where
              ON DUPLICATE KEY UPDATE option_value=VALUES(option_value),autoload='no'",
-            self::CLUSTER_PREFIX, wp_generate_uuid4()
+            self::CLUSTER_PREFIX, $token, $token, time(), self::CLUSTER_PREFIX, self::EPOCH_PREFIX
         ) );
+        if ( $saved ) self::after_commit();
+        return $saved;
     }
 
     /** Bounded maintenance plan. Unresolved legacy URLs remain pending, never guessed. */
-    public static function pending_clusters( $limit = 20, $worker = false ) {
+    public static function pending_clusters( $limit = 20, $worker = false, $after = 0 ) {
         global $wpdb;
         if ( ! current_user_can( 'manage_options' ) && ! ( $worker && wp_doing_cron() ) ) return [];
         $table = GML_Resource_Manifest_Store::manifest_table();
         $rows = $wpdb->get_results( $wpdb->prepare(
-            "SELECT d.option_name,d.option_value AS token,m.id,m.resource_key,m.source_url_hash,u.option_value AS urls
+            "SELECT d.option_id,d.option_name,d.option_value AS token,m.id,m.resource_key,m.source_url_hash,u.option_value AS urls
              FROM {$wpdb->options} d
              LEFT JOIN $table m ON m.id=CAST(SUBSTRING(d.option_name,%d) AS UNSIGNED)
              LEFT JOIN {$wpdb->options} u ON u.option_name=CONCAT(%s,SUBSTRING(d.option_name,%d))
-             WHERE d.option_name LIKE %s ORDER BY d.option_id LIMIT %d",
+             WHERE d.option_name LIKE %s ORDER BY (d.option_id<=%d),d.option_id LIMIT %d",
             strlen(self::CLUSTER_PREFIX)+1, self::URL_PREFIX, strlen(self::CLUSTER_PREFIX)+1,
-            $wpdb->esc_like( self::CLUSTER_PREFIX ) . '%', max( 1, min( 100, (int) $limit ) )
+            $wpdb->esc_like( self::CLUSTER_PREFIX ) . '%', absint( $after ), max( 1, min( 100, (int) $limit ) )
         ) );
         $result = [];
         foreach ( (array) $rows as $row ) {
@@ -113,8 +172,8 @@ class GML_Page_Cache {
             if ( $resource && hash_equals( (string) $row->source_url_hash, $resource->get_source_url_hash() ) ) {
                 $urls = array_values( array_unique( array_merge( $urls, self::cluster_urls( $resource ) ) ) );
             }
-            $result[] = [ 'name' => $row->option_name, 'token' => $row->token, 'resource_id' => (int) $row->id,
-                'resource_key' => $row->resource_key, 'urls' => $urls, 'blocked' => ! $urls ];
+            $result[] = [ 'option_id' => (int) $row->option_id, 'name' => $row->option_name, 'token' => $row->token, 'resource_id' => (int) $row->id,
+                'resource_key' => $row->resource_key, 'urls' => $urls, 'blocked' => ! $urls || ! $row->id ];
         }
         return $result;
     }
@@ -123,6 +182,16 @@ class GML_Page_Cache {
     public static function acknowledge_cluster( $name, $token, $worker = false ) {
         global $wpdb;
         if ( ( ! current_user_can( 'manage_options' ) && ! ( $worker && wp_doing_cron() ) ) || ! preg_match( '/^' . self::CLUSTER_PREFIX . '[1-9][0-9]*$/D', $name ) || ! wp_is_uuid( $token ) ) return false;
+        // Preserve the verified legacy token as render metadata before its
+        // exact-token deletion. A concurrent new mutation still wins the CAS.
+        // No queue time is invented for older tokens without a matching epoch.
+        if ( false === $wpdb->query( $wpdb->prepare(
+            "INSERT INTO {$wpdb->options} (option_name,option_value,autoload)
+             SELECT CONCAT(%s,SUBSTRING(d.option_name,%d)),d.option_value,'no' FROM {$wpdb->options} d
+             WHERE d.option_name=%s AND d.option_value=%s
+             ON DUPLICATE KEY UPDATE option_value=IF(SUBSTRING_INDEX({$wpdb->options}.option_value,'|',1)=VALUES(option_value),{$wpdb->options}.option_value,VALUES(option_value)),autoload='no'",
+            self::EPOCH_PREFIX, strlen( self::CLUSTER_PREFIX ) + 1, $name, $token
+        ) ) ) return false;
         return 1 === $wpdb->query( $wpdb->prepare(
             "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value=%s", $name, $token
         ) );

@@ -20,11 +20,51 @@ final class GML_Manual_Translation {
         return ['queue'=>$queue,'resources'=>$refs,'tm'=>$tm];
     }
 
+    /** Read-only existing-asset impact; capped safely, never a scan or cache write. */
+    public static function editor_snapshot( $id, $locking = false ) {
+        global $wpdb;
+        if ( ! current_user_can( 'manage_options' ) || ! GML_Resource_Manifest_Store::tables_ready() ) return [];
+        $tm = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$wpdb->prefix}gml_index WHERE id=%d" . ( $locking ? ' FOR UPDATE' : '' ), (int) $id ), ARRAY_A );
+        if ( ! $tm || ! hash_equals( md5( $tm['source_text'] ), $tm['source_hash'] ) ) return [];
+        $m = GML_Resource_Manifest_Store::manifest_table(); $s = GML_Resource_Manifest_Store::relation_table();
+        $refs = $wpdb->get_results( $wpdb->prepare( "SELECT m.id,m.resource_key,m.manifest_generation,m.manifest_fingerprint,m.global_generation,m.discovery_state,m.source_revision,s.context_type,s.context_key
+            FROM $m m INNER JOIN $s s ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
+            WHERE s.source_hash=%s ORDER BY m.id LIMIT 1001" . ( $locking ? ' FOR UPDATE' : '' ), $tm['source_hash'] ), ARRAY_A );
+        if ( $wpdb->last_error !== '' || count( (array) $refs ) > 1000 ) return [];
+        // Read current DB configuration, including inside a mutation transaction.
+        $config = $wpdb->get_results( $wpdb->prepare( "SELECT option_name,option_value FROM {$wpdb->options} WHERE option_name IN (%s,%s,%s) ORDER BY option_name" . ( $locking ? ' FOR UPDATE' : '' ),
+            GML_Resource_Manifest_Manager::GLOBAL_OPTION, 'gml_source_lang', 'gml_languages' ), ARRAY_A );
+        if ( $wpdb->last_error !== '' ) return [];
+        return [ 'tm' => $tm, 'resources' => (array) $refs, 'configuration' => $config ];
+    }
+
+    /** Validate the preview again under the existing M/R/S + TM transaction. */
+    public static function editor_guard( $id, $expected ) {
+        return static function() use ( $id, $expected ) {
+            $snapshot = self::editor_snapshot( $id, true );
+            return $snapshot && is_string( $expected ) && hash_equals( self::token( $snapshot ), $expected );
+        };
+    }
+
     public static function token(array $snapshot) { return hash('sha256',wp_json_encode($snapshot)); }
     public static function job() { return (array)get_option(self::JOB,[]); }
     public static function pending_id() {
         $job=self::job();
         return in_array($job['state']??'',['accepted','generating','waiting'],true) && ($job['expires']??0)>time() ? (int)($job['id']??0) : 0;
+    }
+    /** Read accepted work after acquiring the provider lease; request caches may be stale. */
+    public static function pending_id_from_storage() {
+        global $wpdb;
+        $raw = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", self::JOB ) );
+        if ( $wpdb->last_error !== '' ) return new WP_Error( 'manual_job_read', 'The current explicit AI request could not be read safely.' );
+        if ( $raw === null ) return 0;
+        $job = @unserialize( $raw, [ 'allowed_classes' => false ] );
+        if ( ! is_array( $job ) ) return new WP_Error( 'manual_job_read', 'The current explicit AI request metadata is unreadable.' );
+        if ( ! in_array( $job['state'] ?? '', [ 'accepted', 'generating', 'waiting' ], true ) ) return 0;
+        if ( ! is_numeric( $job['id'] ?? null ) || ! is_numeric( $job['expires'] ?? null ) || (int) $job['id'] < 1 ) {
+            return new WP_Error( 'manual_job_read', 'The current explicit AI request metadata is incomplete.' );
+        }
+        return (int) $job['expires'] > time() ? (int) $job['id'] : 0;
     }
     public static function request($id,$expected) {
         if(!current_user_can('manage_options')) return new WP_Error('forbidden','Permission denied.');
@@ -36,6 +76,7 @@ final class GML_Manual_Translation {
             if(self::pending_id()) return new WP_Error('manual_busy','Another explicit item is being processed.');
             $snapshot=self::snapshot($id);
             if(!$snapshot || !hash_equals(self::token($snapshot),(string)$expected)) return new WP_Error('source_conflict','The source or translation changed. Refresh and review it again.');
+            if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ] ) ) return new WP_Error( 'manual_publish_protected', 'This source is protected for manual publishing. No AI request was created.' );
             $previous=self::job();
             if(($previous['requested_at']??0)>time()-30) return new WP_Error('rate_limited','Wait 30 seconds before another explicit request.');
             if(!in_array($snapshot['queue']['target_lang'],GML_Language_Utils::enabled_local_target_codes(),true)) return new WP_Error('language_disabled','This local language is disabled.');
@@ -127,6 +168,55 @@ final class GML_Manual_Translation {
         if($saved) self::resolve_queue_error($id);
         return $saved;
     }
+    /** One focused manifest item; no queue row or placeholder TM is created. */
+    public static function inventory_snapshot( $key, $hash, $lang, $locking = false ) {
+        global $wpdb;
+        if ( ! is_string( $key ) || ! is_string( $hash ) || ! is_string( $lang ) ) return [];
+        if ( ! preg_match( '/^[a-f0-9]{32}$/D', $hash ) || ! in_array( $lang, GML_Resource_Approval::get_reviewable_languages(), true ) ) return [];
+        $source = get_option( 'gml_source_lang', 'en' );
+        $m = GML_Resource_Manifest_Store::manifest_table(); $s = GML_Resource_Manifest_Store::relation_table();
+        $text = GML_Resource_Manifest_Store::source_text_sql();
+        $row = $wpdb->get_row( $wpdb->prepare( "SELECT m.id,m.manifest_generation,m.source_revision,s.context_type,$text AS source_text
+            FROM $m m INNER JOIN $s s ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
+            LEFT JOIN {$wpdb->prefix}gml_index i ON i.source_hash=s.source_hash AND i.source_lang=%s AND i.target_lang=%s
+            LEFT JOIN {$wpdb->prefix}gml_queue q ON q.id=(SELECT MAX(q2.id) FROM {$wpdb->prefix}gml_queue q2 WHERE q2.source_hash=s.source_hash AND q2.source_lang=%s AND q2.target_lang=%s AND q2.context_type=s.context_type)
+            WHERE m.resource_key=%s AND s.source_hash=%s AND m.discovery_state='complete' AND m.global_generation=%d LIMIT 1" . ( $locking ? ' FOR UPDATE' : '' ),
+            $source, $lang, $source, $lang, $key, $hash, GML_Resource_Manifest_Manager::global_generation() ), ARRAY_A );
+        if ( ! $row || ! is_string( $row['source_text'] ) || $row['source_text'] === '' || $wpdb->last_error !== '' ) return [];
+        $identity = GML_Resource_Identity::resolve( $key );
+        if ( ! $identity || ! hash_equals( $identity->get_source_revision(), $row['source_revision'] ) ) return [];
+        // Review generations cover reviewed resources; the existing persistent
+        // render epoch also fences create/delete cycles on unreviewed resources.
+        $refs = $wpdb->get_results( $wpdb->prepare( "SELECT DISTINCT m.id,m.resource_key,m.manifest_generation,m.manifest_fingerprint,m.global_generation,m.discovery_state,m.source_revision,COALESCE(v.generation,1) AS translation_generation,COALESCE(e.option_value,'') AS render_epoch
+            FROM $m m INNER JOIN $s s ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
+            LEFT JOIN {$wpdb->prefix}gml_resource_translation_versions v ON v.resource_id=m.id AND v.target_lang=%s
+            LEFT JOIN {$wpdb->options} e ON e.option_name=CONCAT(%s,m.id)
+            WHERE s.source_hash=%s ORDER BY m.id" . ( $locking ? ' FOR UPDATE' : '' ), $lang, GML_Page_Cache::EPOCH_PREFIX, $hash ), ARRAY_A );
+        if ( ! $refs || $wpdb->last_error !== '' ) return [];
+        foreach ( $refs as $ref ) if ( $ref['discovery_state'] !== 'complete' || (int) $ref['global_generation'] !== GML_Resource_Manifest_Manager::global_generation() ) return [];
+        $tm = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$wpdb->prefix}gml_index WHERE source_hash=%s AND source_lang=%s AND target_lang=%s" . ( $locking ? ' FOR UPDATE' : '' ), $hash, $source, $lang ), ARRAY_A );
+        if ( $wpdb->last_error !== '' ) return [];
+        return [ 'queue' => [ 'source_hash' => $hash, 'source_text' => $row['source_text'], 'source_lang' => $source, 'target_lang' => $lang, 'context_type' => $row['context_type'] ],
+            'resources' => $refs, 'tm' => $tm, 'resource_key' => $key, 'manifest_generation' => (int) $row['manifest_generation'], 'source_revision' => $row['source_revision'] ];
+    }
+
+    public static function save_inventory( $key, $hash, $lang, $expected, $text ) {
+        if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'gml_inventory_permission', 'Permission denied.' );
+        foreach ( [ $key, $hash, $lang, $expected, $text ] as $value ) if ( ! is_string( $value ) ) return new WP_Error( 'gml_inventory_text', 'Translation parameters must be plain text.' );
+        $snapshot = self::inventory_snapshot( $key, $hash, $lang );
+        if ( ! $snapshot || ! hash_equals( self::token( $snapshot ), (string) $expected ) || ! empty( $snapshot['tm'] ) ) return new WP_Error( 'gml_inventory_conflict', 'Source or translation changed. Existing translations were kept.' );
+        $text = GML_Translation_Text::plain_text( $text );
+        if ( trim( $text ) === '' || strlen( $text ) > 100000 || strlen( $snapshot['queue']['source_text'] ) > 65535 || GML_Translation_Text::obvious_contamination( $snapshot['queue']['source_text'], $text ) ) return new WP_Error( 'gml_inventory_text', 'Invalid translation or source exceeds the existing Translation Memory text limit.' );
+        $guard = static function() use ( $key, $hash, $lang, $expected ) {
+            $fresh = self::inventory_snapshot( $key, $hash, $lang, true );
+            return $fresh && empty( $fresh['tm'] ) && hash_equals( (string) $expected, self::token( $fresh ) );
+        };
+        $result = GML_Translation_Memory::insert_missing_batch( [ array_merge( $snapshot['queue'], [ 'translated_text' => $text, 'status' => 'manual' ] ) ], $guard );
+        if ( ! $result || (int) $result['inserted'] !== 1 ) return new WP_Error( 'gml_inventory_conflict', 'The manual translation was not saved. Refresh the current snapshot.' );
+        self::resolve_asset_failures( (object) $snapshot['queue'] );
+        return true;
+    }
+
     private static function resolve_queue_error($id) {
         global $wpdb;
         $row=$wpdb->get_row($wpdb->prepare("SELECT * FROM {$wpdb->prefix}gml_queue WHERE id=%d",(int)$id));

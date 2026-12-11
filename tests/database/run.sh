@@ -24,6 +24,7 @@ run_scenario() {
 
 php "$ROOT/preflight.php"
 php "$ROOT/../test-format-quality.php"
+php "$ROOT/../test-cache-proof-fields.php"
 php "$ROOT/empty-database-preflight.php"
 run_scenario php "$ROOT/upgrade.php"
 run_scenario php "$ROOT/request-context.php" ajax
@@ -80,6 +81,25 @@ for scenario in resume breaker sample schedule queue-schedule no-key unauthorize
     run_scenario php "$ROOT/crawl.php" "$scenario"
 done
 run_scenario php "$ROOT/incremental-sync.php"
+run_scenario php "$ROOT/inventory-recovery.php"
+expected_scenarios=$((expected_scenarios + 1))
+for isolation in repeatable committed; do
+    for readiness_case in existing missing; do
+        run_scenario php "$ROOT/readiness-tm-concurrency.php" prepare "$readiness_case" "$isolation"
+        reader_log="$(mktemp)"
+        writer_log="$(mktemp)"
+        php "$ROOT/readiness-tm-concurrency.php" reader "$readiness_case" "$isolation" >"$reader_log" 2>&1 & reader_pid=$!
+        php "$ROOT/readiness-tm-concurrency.php" writer "$readiness_case" "$isolation" >"$writer_log" 2>&1 & writer_pid=$!
+        wait "$reader_pid"
+        wait "$writer_pid"
+        cat "$reader_log" "$writer_log"
+        grep -Fq 'MARKER wordpress_bootstrap_loaded' "$reader_log"
+        grep -Fq 'MARKER wordpress_bootstrap_loaded' "$writer_log"
+        rm -f "$reader_log" "$writer_log"
+        run_scenario php "$ROOT/readiness-tm-concurrency.php" verify "$readiness_case" "$isolation"
+        expected_scenarios=$((expected_scenarios + 2))
+    done
+done
 
 slug="$(basename "$GML_TEST_PRODUCT_DIR")"
 test "$slug" = gml-seo || test "$slug" = gml-translate
@@ -153,11 +173,49 @@ run_scenario php "$ROOT/page-workflow.php"
 php "$ROOT/../test-page-readiness-policy.php"
 expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/page-scheduling-cache.php"
+run_scenario php "$ROOT/inventory-cache-effects.php"
+run_scenario php "$ROOT/cache-worker-verification.php"
+run_scenario php "$ROOT/shortcode-controls.php"
+run_scenario php "$ROOT/reliability-editing.php"
+run_scenario php "$ROOT/editor-impact-ajax.php"
+expected_scenarios=$((expected_scenarios + 3))
+run_scenario php "$ROOT/manifest-source.php"
+run_scenario php "$ROOT/legacy-source-followup.php"
+expected_scenarios=$((expected_scenarios + 1))
+if [ -f "$GML_TEST_WP_ROOT/wp-content/plugins/woocommerce/woocommerce.php" ] && [ -f "$GML_TEST_PRODUCT_DIR/tests/fixtures/wc-gallery-alt-translations.json" ]; then
+    run_scenario php "$ROOT/wc-thumbnail-alt.php"
+    expected_scenarios=$((expected_scenarios + 1))
+fi
+expected_scenarios=$((expected_scenarios + 1))
+expected_scenarios=$((expected_scenarios + 2))
 expected_scenarios=$((expected_scenarios + 2))
 run_scenario php "$ROOT/worker-continuation.php"
 run_scenario php "$ROOT/worker-recovery.php"
 expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/item-resolution.php"
+run_scenario php "$ROOT/inventory-integrity.php"
+expected_scenarios=$((expected_scenarios + 1))
+# Manual-publish tests exercise the native Translate admin adapter as well as Core.
+if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
+    export GML_MANUAL_TEST_BARRIERS="$(mktemp -d)"
+    for manual_case in flow queued-retry unexpected-shared cancel conflicts-failure busy inflight concurrent-prepare admin-provider identity-effects multi-resource configuration-storage; do
+        rm -f "$GML_MANUAL_TEST_BARRIERS"/*
+        run_scenario php "$ROOT/manual-publish/protection.php" "$manual_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
+    for refinement_case in large-new large-full declared-limit read-fail old-generation growth-unused growth-declared active-read-fail cas-new-ref history-finish history-queued finish-gap durable-discovery manifest-rollback observe-concurrency finish-observe-race same-second-source late-source-cas observe-write-fail identity-limit; do
+        rm -f "$GML_MANUAL_TEST_BARRIERS"/*
+        run_scenario php "$ROOT/manual-publish/refinement.php" "$refinement_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
+    for review_case in cached-job-prepare job-between-check-and-lease cached-job-finish worker-job-between-check-and-lease worker-pending-read-error worker-pending-malformed pending-read-error pending-read-error-finish pending-malformed expired-pending legacy-pending-recovery four-language-workers four-language-fill fill-form-conflict fill-form-other-editor fill-form-escape fill-form-new-guard prepare-form-context prepare-form-other-guard; do
+        rm -f "$GML_MANUAL_TEST_BARRIERS"/*
+        run_scenario php "$ROOT/manual-publish/review.php" "$review_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
+    rm -r "$GML_MANUAL_TEST_BARRIERS"
+    unset GML_MANUAL_TEST_BARRIERS
+fi
 if [ -f "$GML_TEST_PRODUCT_DIR/tests/database/uninstall.php" ]; then
     expected_scenarios=$((expected_scenarios + 1))
     run_scenario php "$GML_TEST_PRODUCT_DIR/tests/database/uninstall.php"
