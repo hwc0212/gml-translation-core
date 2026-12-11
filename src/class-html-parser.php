@@ -187,11 +187,14 @@ class GML_HTML_Parser {
                 if ( $selector[0] === '.' && in_array( substr( $selector, 1 ), $classes, true ) ) $excluded = true;
                 if ( $selector[0] === '#' && ( $attributes['id'] ?? '' ) === substr( $selector, 1 ) ) $excluded = true;
             }
-            if ( ! in_array( $name_text, $void_tags, true ) ) $stack[] = [ $name_text, $excluded ];
+            $in_gallery = $stack && ! empty( $stack[count( $stack ) - 1][2] );
+            if ( $name_text === 'div' && in_array( 'woocommerce-product-gallery__image', $classes, true ) ) $in_gallery = true;
+            if ( ! in_array( $name_text, $void_tags, true ) ) $stack[] = [ $name_text, $excluded, $in_gallery ];
             $context['text_excluded'] = $stack && $stack[count($stack) - 1][1];
             $context['tag_excluded'] = $excluded;
             if ( $excluded || in_array( $name_text, $this->skip_tags, true ) ) return $tag;
             $allowed = $this->text_attrs;
+            if ( $name_text === 'img' && $in_gallery ) $allowed[] = 'data-caption';
             if ( $name_text === 'div' && in_array( 'woocommerce-product-gallery__image', $classes, true ) ) $allowed[] = 'data-thumb-alt';
             if ( $name_text === 'meta' ) {
                 $meta_name = strtolower( ( $attributes['name'] ?? '' ) ?: ( $attributes['property'] ?? '' ) );
@@ -203,12 +206,25 @@ class GML_HTML_Parser {
             return preg_replace_callback( $pattern, function( $attribute ) use ( $replacements, $allowed ) {
                 if ( ! in_array( strtolower( $attribute[2] ), $allowed, true ) ) return $attribute[0];
                 $raw = $attribute[4] !== null ? $attribute[5] : $attribute[6];
-                $translated = $this->translated_attribute_value( $raw, $replacements );
+                $translated = strtolower( $attribute[2] ) === 'data-caption'
+                    ? $this->translated_caption_value( $raw, $replacements )
+                    : $this->translated_attribute_value( $raw, $replacements );
                 if ( $translated === $raw ) return $attribute[0];
                 $quote = $attribute[4] !== null ? $attribute[4] : '"';
                 return $attribute[1] . $attribute[2] . $attribute[3] . $quote . $translated . $quote;
             }, $tag, -1, $count, PREG_UNMATCHED_AS_NULL );
         }, $tokenise, $replacements, $context );
+    }
+
+    /** PhotoSwipe consumes this attribute as HTML, so encode its text layer too. */
+    private function translated_caption_value( $raw, array $replacements ) {
+        $key = trim( html_entity_decode( $raw, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+        if ( $key === '' || ! array_key_exists( $key, $replacements ) || $replacements[ $key ] === $key ) return $raw;
+        $value = html_entity_decode( (string) $replacements[ $key ], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+        $value = trim( GML_Translation_Text::clean_markdown_wrappers( GML_Translation_Text::plain_text( $value ) ) );
+        if ( $value === '' ) return $raw;
+        $text = htmlspecialchars( $value, ENT_NOQUOTES | ENT_HTML5, 'UTF-8' );
+        return htmlspecialchars( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
     }
 
     private function input_has_ui_value( $type, $name ) {
@@ -306,8 +322,8 @@ class GML_HTML_Parser {
                     if ( $name === 'script' && ! $context['tag_excluded'] && GML_Breadcrumb_JSONLD::is_script_tag( $tag ) ) {
                         $contents = GML_Breadcrumb_JSONLD::map( $contents, static function( $name ) use ( $replacements ) {
                             $key = GML_Breadcrumb_JSONLD::text( $name );
-                            if ( ! isset($replacements[$key]) || trim((string)$replacements[$key]) === '' ) return $name;
-                            return GML_Breadcrumb_JSONLD::text( GML_Translation_Text::clean_markdown_wrappers( (string)$replacements[$key] ) );
+                            if ( ! isset($replacements[ $key ]) || trim((string)$replacements[ $key ]) === '' ) return $name;
+                            return GML_Breadcrumb_JSONLD::text( GML_Translation_Text::clean_markdown_wrappers( (string)$replacements[ $key ] ) );
                         } );
                     }
                     $block = $mapped_tag . $contents . $close[0][0];
@@ -407,6 +423,14 @@ class GML_HTML_Parser {
             if ( $tag === 'title' ) { $this->extract_title( $node, $nodes ); return; }
 
             $attrs = $this->text_attrs;
+            if ( $tag === 'img' ) {
+                for ( $parent = $node->parentNode; $parent instanceof DOMElement; $parent = $parent->parentNode ) {
+                    if ( strtolower( $parent->nodeName ) === 'div' && in_array( 'woocommerce-product-gallery__image', preg_split( '/\s+/', $parent->getAttribute( 'class' ) ), true ) ) {
+                        $attrs[] = 'data-caption';
+                        break;
+                    }
+                }
+            }
             if ( $tag === 'div' && in_array( 'woocommerce-product-gallery__image', preg_split( '/\s+/', $node->getAttribute( 'class' ) ), true ) ) $attrs[] = 'data-thumb-alt';
             if ( $tag === 'input' && $this->input_has_ui_value( $node->getAttribute( 'type' ), $node->getAttribute( 'name' ) ) ) {
                 $attrs[] = 'value';

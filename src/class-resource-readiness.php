@@ -24,12 +24,17 @@ final class GML_Resource_Readiness {
         return true;
     }
 
-    public static function schedule_rebuild() {
+    public static function schedule_rebuild( $not_before = null ) {
         self::ensure_recovery_schedule();
-        if ( ! wp_next_scheduled( self::REBUILD_HOOK, [ 'drain' ] ) ) {
-            return false !== wp_schedule_single_event( time() + 5, self::REBUILD_HOOK, [ 'drain' ] );
-        }
-        return true;
+        $when = max( time() + 5, (int) $not_before );
+        $next = wp_next_scheduled( self::REBUILD_HOOK, [ 'drain' ] );
+        if ( $next && $next <= $when ) return true;
+        // New work may arrive before a lease-expiry retry. Keep one existing
+        // drain event and never postpone an already-due event.
+        if ( $next && false === wp_unschedule_event( $next, self::REBUILD_HOOK, [ 'drain' ] ) ) return false;
+        $saved = false !== wp_schedule_single_event( $when, self::REBUILD_HOOK, [ 'drain' ] );
+        if ( ! $saved && $next ) wp_schedule_single_event( $next, self::REBUILD_HOOK, [ 'drain' ] );
+        return $saved;
     }
 
     public static function get_status( $subject, $lang ) {
@@ -337,7 +342,11 @@ final class GML_Resource_Readiness {
         unset( $mode );
         if ( ! GML_Resource_Manifest_Store::tables_ready() ) return 0;
         $token = GML_Atomic_Option_Lock::acquire( self::REBUILD_LOCK, self::CLAIM_TTL );
-        if ( $token === '' ) return 0;
+        if ( $token === '' ) {
+            $owner = GML_Atomic_Option_Lock::get( self::REBUILD_LOCK );
+            self::schedule_rebuild( (int) $owner['expires'] + 1 );
+            return 0;
+        }
         try {
             $ids = self::find_rebuild_candidates();
             if ( ! $ids ) return 0;
@@ -356,22 +365,56 @@ final class GML_Resource_Readiness {
             return $written;
         } finally {
             GML_Atomic_Option_Lock::release( self::REBUILD_LOCK, $token );
+            // A competing Cron may have consumed our pre-claim wakeup. Inspect
+            // durable rows AFTER release (which also evicts stale option reads).
+            self::schedule_pending_rebuild();
         }
+    }
+
+    /** Reuse the same drain for current work, or the earliest abandoned claim. */
+    private static function schedule_pending_rebuild() {
+        global $wpdb;
+        $readiness = GML_Resource_Manifest_Store::readiness_table();
+        $manifests = GML_Resource_Manifest_Store::manifest_table();
+        $global = self::global_generation();
+        $row = $wpdb->get_row( $wpdb->prepare(
+            "(SELECT 'stale' AS status,NULL AS claimed_at FROM $readiness r USE INDEX (status_id)
+              INNER JOIN $manifests m ON m.id=r.resource_id
+              WHERE r.status='stale' AND m.discovery_state='complete' AND m.global_generation=%d LIMIT 1)
+             UNION ALL
+             (SELECT 'rebuilding' AS status,MIN(r.calculated_at) AS claimed_at FROM $readiness r USE INDEX (status_id)
+              INNER JOIN $manifests m ON m.id=r.resource_id
+              WHERE r.status='rebuilding' AND m.discovery_state='complete' AND m.global_generation=%d
+              HAVING claimed_at IS NOT NULL) LIMIT 1", $global, $global
+        ) );
+        // Failed diagnostics must not create a five-second polling loop.
+        // Durable rows remain protected by the existing hourly recovery.
+        if ( $wpdb->last_error !== '' ) return false;
+        if ( ! $row ) return true;
+        if ( $row->status === 'stale' ) return self::schedule_rebuild();
+        // calculated_at is WordPress-local SQL time; lease tokens use Unix UTC.
+        try { $claimed = new DateTimeImmutable( $row->claimed_at, wp_timezone() ); }
+        catch ( Throwable $error ) { return false; }
+        return self::schedule_rebuild( $claimed->getTimestamp() + self::CLAIM_TTL + 1 );
     }
 
     private static function find_rebuild_candidates() {
         global $wpdb;
         $readiness = GML_Resource_Manifest_Store::readiness_table();
+        $manifests = GML_Resource_Manifest_Store::manifest_table();
+        $global = self::global_generation();
         $ids = array_map( 'intval', (array) $wpdb->get_col( $wpdb->prepare(
-            "SELECT id FROM $readiness USE INDEX (status_id) WHERE status='stale' ORDER BY id ASC LIMIT %d",
-            self::REBUILD_BATCH
+            "SELECT r.id FROM $readiness r USE INDEX (status_id) INNER JOIN $manifests m ON m.id=r.resource_id
+             WHERE r.status='stale' AND m.discovery_state='complete' AND m.global_generation=%d ORDER BY r.id ASC LIMIT %d",
+            $global, self::REBUILD_BATCH
         ) ) );
         $remaining = self::REBUILD_BATCH - count( $ids );
         if ( $remaining < 1 ) return $ids;
         $cutoff = date( 'Y-m-d H:i:s', current_time( 'timestamp' ) - self::CLAIM_TTL );
         $expired = array_map( 'intval', (array) $wpdb->get_col( $wpdb->prepare(
-            "SELECT id FROM $readiness USE INDEX (status_id) WHERE status='rebuilding' AND calculated_at<=%s ORDER BY id ASC LIMIT %d",
-            $cutoff, $remaining
+            "SELECT r.id FROM $readiness r USE INDEX (status_id) INNER JOIN $manifests m ON m.id=r.resource_id
+             WHERE r.status='rebuilding' AND r.calculated_at<=%s AND m.discovery_state='complete' AND m.global_generation=%d ORDER BY r.id ASC LIMIT %d",
+            $cutoff, $global, $remaining
         ) ) );
         return array_values( array_unique( array_merge( $ids, $expired ) ) );
     }
