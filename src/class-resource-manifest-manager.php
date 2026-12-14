@@ -15,6 +15,7 @@ final class GML_Resource_Manifest_Manager {
     public static function register_hooks() {
         if ( self::$registered ) return;
         self::$registered = true;
+        GML_Manual_Resource_Publish::register_hooks();
         add_action( 'save_post', [ __CLASS__, 'post_changed' ], 40, 3 );
         add_action( 'before_delete_post', [ __CLASS__, 'post_deleted' ], 40, 2 );
         add_action( 'created_term', [ __CLASS__, 'term_changed' ], 40, 3 );

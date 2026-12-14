@@ -939,3 +939,5 @@ held metadata/named locks, real permission failure/recovery, eight concurrent
 enqueues and visitor bootstraps, AJAX/Cron exclusion, pause/breaker/sample/key
 states, cron scheduling failure, capability and nonce rejection. API calls are
 blocked. This does not replace theme/CDN/Redis and paid-provider staging tests.
+
+First-publication resource protection (0.9.34 local candidate): see [workflow, concurrency and rollback](docs/manual-first-publication.md).

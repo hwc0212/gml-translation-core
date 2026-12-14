@@ -198,6 +198,10 @@ expected_scenarios=$((expected_scenarios + 1))
 # Manual-publish tests exercise the native Translate admin adapter as well as Core.
 if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
     export GML_MANUAL_TEST_BARRIERS="$(mktemp -d)"
+    for publication_case in cancel flow queued cas workers inflight late terms permissions fault fields limit provider-busy capture-fault; do
+        run_scenario php "$ROOT/manual-publish/first-publication.php" "$publication_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
     for manual_case in flow queued-retry unexpected-shared cancel conflicts-failure busy inflight concurrent-prepare admin-provider identity-effects multi-resource configuration-storage; do
         rm -f "$GML_MANUAL_TEST_BARRIERS"/*
         run_scenario php "$ROOT/manual-publish/protection.php" "$manual_case"

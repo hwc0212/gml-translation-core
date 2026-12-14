@@ -21,7 +21,8 @@ class GML_Translation_Content_Crawler {
 	const LOCK_OPTION            = 'gml_translation_crawl_lock';
 	const LOCK_TTL               = 300;
 
-	public function __construct() {
+	public function __construct( $register = true ) {
+        if ( ! $register ) return;
 		add_action( static::CRON_HOOK, [ $this, 'crawl_batch' ] );
 		add_action( static::INCREMENTAL_CRON_HOOK, [ $this, 'discover_changed_content' ] );
 		add_filter( 'cron_schedules', [ static::class, 'add_schedule' ] );
@@ -136,7 +137,8 @@ class GML_Translation_Content_Crawler {
 				try {
 					$post = get_post( $post_id );
 					if ( $post instanceof WP_Post && $post->post_status === 'publish' ) {
-						$html = $this->fetch_rendered_html( $post );
+						GML_Manual_Publish::capture_resource( GML_Resource_Identity::for_post( $post ) );
+                        $html = $this->fetch_rendered_html( $post );
 						if ( empty( $html ) ) $html = $this->build_post_html( $post );
 						if ( $html !== '' ) {
 							if ( ! static::renew_lock( $lock_token ) ) return;
@@ -329,7 +331,8 @@ class GML_Translation_Content_Crawler {
 			if ( ! static::renew_lock( $lock_token ) ) return;
 			$processed++;
 			try {
-				$html = $this->fetch_rendered_html( $post );
+				GML_Manual_Publish::capture_resource( GML_Resource_Identity::for_post( $post ) );
+                        $html = $this->fetch_rendered_html( $post );
 				if ( empty( $html ) ) {
 					$html = $this->build_post_html( $post );
 				}
@@ -407,6 +410,12 @@ class GML_Translation_Content_Crawler {
 		}
 		return $body;
 	}
+
+    /** Existing local field extraction only; never fetch a URL or register work. */
+    public static function protection_nodes( WP_Post $post ) {
+        $reader = new self( false );
+        return ( new GML_HTML_Parser() )->parse( $reader->build_post_html( $post ) )['nodes'];
+    }
 
 	protected function build_post_html( $post ) {
 		$parts = [];

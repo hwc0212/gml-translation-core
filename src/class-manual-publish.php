@@ -1,6 +1,7 @@
 <?php
 /** One bounded preparation; existing queue, lease and TM mutation contract. */
 if ( ! defined( 'ABSPATH' ) ) exit;
+require_once __DIR__ . '/class-manual-resource-publish.php';
 
 final class GML_Manual_Publish {
     const OPTION = 'gml_manual_publish_guard';
@@ -9,8 +10,9 @@ final class GML_Manual_Publish {
     const MAX_TEXT_BYTES = 8192;
     const MAX_TUPLES = 12000;
 
-    public static function scope( array $state ) { return $state['scope'] ?? 'full_page'; }
+    public static function scope( array $state ) { return ( $state['version'] ?? 0 ) === 2 ? 'resources' : ( $state['scope'] ?? 'full_page' ); }
     public static function protected_hashes( array $state ) {
+        if ( ( $state['version'] ?? 0 ) === 2 ) return $state['hashes'];
         $hashes = $state['hashes'];
         if ( self::scope( $state ) === 'new_assets' ) $hashes = array_values( array_diff( $hashes, $state['baseline_hashes'] ) );
         return array_values( array_unique( array_merge( $hashes, [ $state['source_hash'] ] ) ) );
@@ -30,6 +32,7 @@ final class GML_Manual_Publish {
         if ( $wpdb->last_error !== '' ) return new WP_Error( 'gml_manual_read', 'Manual protection could not be read. AI requests are blocked until storage can be read safely.' );
         if ( $raw === null ) return null;
         $state = is_string( $raw ) ? @unserialize( $raw, [ 'allowed_classes' => false ] ) : false;
+        if ( is_array( $state ) && ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::validate( $state );
         if ( ! is_array( $state ) || ( $state['version'] ?? 0 ) !== 1 || ! is_string( $state['id'] ?? null ) || $state['id'] === ''
             || ! is_array( $state['keys'] ?? null ) || ! $state['keys'] || count( $state['keys'] ) > self::MAX_RESOURCES
             || ! is_array( $state['objects'] ?? null ) || ! $state['objects'] || count( $state['objects'] ) > self::MAX_RESOURCES
@@ -55,6 +58,7 @@ final class GML_Manual_Publish {
         $state = $state ?? self::state();
         if ( is_wp_error( $state ) || ( $state && isset( $state['scope_fault'] ) ) ) return ' AND 1=0';
         if ( ! $state ) return '';
+        if ( ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::exclusion_sql( $state, $alias );
         $alias = preg_match( '/^[a-z][a-z0-9_]*$/D', $alias ) ? $alias : 'q';
         $hashes = self::protected_hashes( $state ); $objects = implode( ',', array_map( 'absint', $state['objects'] ) );
         $m = GML_Resource_Manifest_Store::manifest_table(); $s = GML_Resource_Manifest_Store::relation_table();
@@ -65,8 +69,17 @@ final class GML_Manual_Publish {
     public static function blocked_hashes( array $hashes, $subject = null ) {
         global $wpdb;
         $hashes = array_values( array_unique( $hashes ) ); if ( ! $hashes ) return [];
+        $captured = GML_Manual_Resource_Publish::request_blocked( $hashes, $subject );
+        $available = array_values( array_diff( $hashes, $captured ) );
+        if ( ! $available ) return $captured;
+        $active_blocked = self::blocked_current_hashes( $available, $subject );
+        return array_values( array_unique( array_merge( $captured, $active_blocked ) ) );
+    }
+    private static function blocked_current_hashes( array $hashes, $subject = null ) {
+        global $wpdb;
         $state = self::state(); if ( is_wp_error( $state ) || ( $state && isset( $state['scope_fault'] ) ) ) return $hashes;
         if ( ! $state ) return [];
+        if ( ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::blocked( $state, $hashes, $subject );
         $resource = $subject instanceof GML_Resource_Identity ? $subject : ( $subject !== null ? GML_Resource_Identity::resolve( $subject ) : GML_Resource_Identity::current_public() );
         $protected = self::protected_hashes( $state );
         if ( self::selected( $state, $resource ) ) return self::scope( $state ) === 'full_page' ? $hashes
@@ -88,6 +101,7 @@ final class GML_Manual_Publish {
         global $wpdb;
         $state = self::state(); if ( is_wp_error( $state ) ) return $state;
         if ( ! $state ) return true;
+        if ( ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::observe( $state, $subject, $hashes, $retain_current );
         $resource = $subject instanceof GML_Resource_Identity ? $subject : GML_Resource_Identity::resolve( $subject );
         if ( ! self::selected( $state, $resource ) ) return true;
         $hashes = array_values( array_unique( array_filter( $hashes, static function( $hash ) { return is_string( $hash ) && preg_match( '/^[a-f0-9]{32}$/D', $hash ); } ) ) );
@@ -138,7 +152,9 @@ final class GML_Manual_Publish {
     }
     public static function review() {
         if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Permission denied.' );
-        $state = self::state(); return $state && ! is_wp_error( $state ) ? self::snapshot( $state ) : $state;
+        $state = self::state();
+        if ( is_array( $state ) && ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::review( $state );
+        return $state && ! is_wp_error( $state ) ? self::snapshot( $state ) : $state;
     }
     private static function snapshot( array $state, array $translations = [], $locking = false, $initial = false ) {
         global $wpdb;
@@ -256,6 +272,18 @@ final class GML_Manual_Publish {
         return $token;
     }
 
+    public static function resource_boundary( callable $operation, $hold = false ) {
+        $lease = self::boundary(); if ( is_wp_error( $lease ) ) return $lease;
+        $keep = false;
+        try { $result = $operation( $lease ); $keep = $hold && ! is_wp_error( $result ); return $result; }
+        finally { if ( ! $keep ) GML_Atomic_Option_Lock::release( GML_Queue_Processor::LOCK_OPTION, $lease ); }
+    }
+    public static function capture_resource( $subject ) { GML_Manual_Resource_Publish::capture( $subject ); }
+    public static function preview_resources( array $keys, array $plans = [] ) { return GML_Manual_Resource_Publish::preview( $keys, $plans ); }
+    public static function prepare_resources( array $keys, array $plans, $expected ) { return GML_Manual_Resource_Publish::prepare( $keys, $plans, $expected ); }
+
+    public static function resource_transaction_fence( $token ) { return self::lock_boundary( $token ); }
+
     private static function lock_boundary( $token ) {
         global $wpdb;
         // Prevent lease expiry/takeover while the option and TM transaction commits.
@@ -273,6 +301,7 @@ final class GML_Manual_Publish {
         if ( ! is_string( $expected ) ) return new WP_Error( 'gml_manual_input', 'Invalid preparation snapshot.' );
         if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Permission denied.' );
         $state = self::state(); if ( ! $state || is_wp_error( $state ) ) return new WP_Error( 'gml_manual_missing', 'No readable preparation exists.' );
+        if ( ( $state['version'] ?? 0 ) === 2 ) return new WP_Error( 'gml_resource_guard_editor', 'Use the current inventory manual editor for resource-level protection.' );
         $preview = self::snapshot( $state, $translations );
         if ( is_wp_error( $preview ) ) return $preview;
         // The form token reviews current state; its new human texts are separately confirmed.
@@ -317,6 +346,8 @@ final class GML_Manual_Publish {
     /** No force release: unresolved live or queued assets keep protection active. */
     public static function finish( $expected ) {
         if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Permission denied.' );
+        $active = self::state();
+        if ( is_array( $active ) && ( $active['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::finish( $expected );
         $review = self::review();
         if ( ! $review || is_wp_error( $review ) || ! is_string( $expected ) || ! hash_equals( $review['token'], $expected ) ) return new WP_Error( 'gml_manual_conflict', 'Review the current protection before finishing.' );
         $lease = self::boundary(); if ( is_wp_error( $lease ) ) return $lease;

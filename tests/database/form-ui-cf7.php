@@ -11,7 +11,7 @@ update_option('gml_multilingual_enabled',true);
 update_option('gml_ai_translation_enabled',false);
 update_option('gml_translation_paused',true);
 update_option('gml_source_lang','en');
-$locales=json_decode(file_get_contents(getenv('GML_TEST_PRODUCT_DIR').'/tests/fixtures/rfq-ui-translations.json'),true);
+$locales=json_decode(file_get_contents((getenv('GML_TEST_PRODUCT_TESTS_DIR')?:getenv('GML_TEST_PRODUCT_DIR').'/tests').'/fixtures/rfq-ui-translations.json'),true);
 update_option('gml_languages',array_map(static function($code){return ['code'=>$code,'enabled'=>true];},array_keys($locales)));
 $mail_calls=0;
 add_filter('pre_wp_mail',static function()use(&$mail_calls){$mail_calls++;return false;});

@@ -44,6 +44,7 @@ final class GML_Resource_Manifest_Discovery {
             GML_Resource_Manifest_Store::record_state( $resource, 'excluded', [], null, null, $written_snapshot );
             return new WP_Error( 'gml_resource_excluded', 'Resource is excluded from manifest discovery.' );
         }
+        GML_Manual_Publish::capture_resource( $resource );
         $generation = GML_Resource_Manifest_Manager::global_generation();
         $before = GML_Resource_Manifest_Store::get_by_key( $resource->get_key() );
         if ( $wpdb->last_error !== '' ) return new WP_Error( 'gml_manifest_read' );
