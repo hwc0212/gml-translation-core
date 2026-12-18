@@ -208,18 +208,21 @@ if($old_circuit===false)delete_option('gml_translation_circuit_breaker');else up
 gml_db_assert($GLOBALS['gml_test_http_calls']===0,'cache read-only guard never invokes a model provider');
 echo "OK read-only public probe enqueue regression\n";
 if(class_exists('GML_Gettext_Filter')){
+ $gettext_old_pause=get_option('gml_translation_paused',false);update_option('gml_translation_paused',false);
  $old_ai=get_option('gml_ai_translation_enabled',false);$old_engine=get_option('gml_translation_engine','gemini');$old_key=get_option('gml_api_key_encrypted','');
  update_option('gml_ai_translation_enabled',true);update_option('gml_translation_engine','gemini');update_option('gml_api_key_encrypted','AIzaCacheOnlySyntheticFixture');
  $ref=new ReflectionClass('GML_Gettext_Filter');$gettext=$ref->newInstanceWithoutConstructor();
  $text='Read only gettext probe '.wp_generate_uuid4();$hash=md5($text);
- foreach(['pending'=>[$hash=>['text'=>$text]],'source_lang'=>'en','target_lang'=>'de'] as $key=>$value){$p=$ref->getProperty($key);$p->setAccessible(true);$p->setValue($gettext,$value);}
+ foreach(['dict'=>[],'source_lang'=>'en','target_lang'=>'de'] as $key=>$value){$p=$ref->getProperty($key);$p->setAccessible(true);$p->setValue($gettext,$value);}
  $count=(int)$wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}gml_queue");
- add_filter('gml_translation_frontend_enqueue','__return_false');$gettext->flush_pending();
+ add_filter('gml_translation_frontend_enqueue','__return_false');$gettext->filter_gettext($text,$text,'isolated');$gettext->flush_pending();
  gml_db_assert((int)$wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}gml_queue")===$count,'public probe gettext shutdown cannot enqueue with active AI');
  remove_filter('gml_translation_frontend_enqueue','__return_false');$gettext->flush_pending();
- gml_db_assert((int)$wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}gml_queue")===$count+1,'ordinary gettext shutdown enqueue is preserved');
+ gml_db_assert((int)$wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}gml_queue")===$count,'unrendered ordinary gettext lookup cannot create queue work');
+ $parsed=(new GML_HTML_Parser())->parse('<html><head></head><body><button>'.esc_html($text).'</button></body></html>');(new GML_Cache_Enqueue_Fixture())->translate($parsed,'de');
+ gml_db_assert((int)$wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->prefix}gml_queue")===$count+1,'rendered gettext miss still uses the ordinary HTML translation queue');
  $wpdb->delete($wpdb->prefix.'gml_queue',['source_hash'=>$hash]);
- update_option('gml_ai_translation_enabled',$old_ai);update_option('gml_translation_engine',$old_engine);update_option('gml_api_key_encrypted',$old_key);
+ update_option('gml_ai_translation_enabled',$old_ai);update_option('gml_translation_engine',$old_engine);update_option('gml_api_key_encrypted',$old_key);update_option('gml_translation_paused',$gettext_old_pause);
 }
 echo "OK read-only gettext enqueue regression\n";
 
