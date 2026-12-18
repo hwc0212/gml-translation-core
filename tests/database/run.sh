@@ -218,6 +218,11 @@ if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
         run_scenario php "$ROOT/manual-publish/review.php" "$review_case"
         expected_scenarios=$((expected_scenarios + 1))
     done
+    for taxonomy_case in flow hierarchy deferred routes status lookup-fault read-fault write-fault dirty-fault after-fault recovery race-edit race-routes race-writers race-fault private fanout; do
+        rm -f "$GML_MANUAL_TEST_BARRIERS"/*
+        run_scenario php "$ROOT/taxonomy-sync.php" "$taxonomy_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
     rm -r "$GML_MANUAL_TEST_BARRIERS"
     unset GML_MANUAL_TEST_BARRIERS
 fi

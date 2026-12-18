@@ -55,8 +55,8 @@ final class GML_Resource_Manifest_Discovery {
             return new WP_Error( 'gml_resource_changed', 'Resource changed. Reload before refreshing inventory.' );
         }
         // Reuse the existing cache epoch as a conservative fence for post changes
-        // during this explicit render, including products embedded by the page.
-        $cache_generation = $inventory_request !== null ? GML_Page_Cache::generation() : null;
+        // during an explicit render or a taxonomy render crossing post/relationship SQL.
+        $cache_generation = ( $inventory_request !== null || $resource->get_type() === 'term' ) ? GML_Page_Cache::generation() : null;
         $html = $this->renderer->render( $resource, $inventory_request !== null );
         if ( $generation !== GML_Resource_Manifest_Manager::global_generation()
             || ( $cache_generation !== null && $cache_generation !== GML_Page_Cache::generation() ) ) {

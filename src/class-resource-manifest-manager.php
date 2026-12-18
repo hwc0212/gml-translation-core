@@ -11,12 +11,21 @@ final class GML_Resource_Manifest_Manager {
     const RECOVERY_PAGE = 64;
     private static $registered = false;
     private static $global_bumped = false;
+    private static $taxonomy_route_edits = [];
 
     public static function register_hooks() {
         if ( self::$registered ) return;
         self::$registered = true;
         GML_Manual_Resource_Publish::register_hooks();
         add_action( 'save_post', [ __CLASS__, 'post_changed' ], 40, 3 );
+        add_action( 'pre_post_update', [ __CLASS__, 'before_post_taxonomy_change' ], 40, 2 );
+        add_action( 'transition_post_status', [ __CLASS__, 'post_taxonomy_archives_changed' ], 40, 3 );
+        add_action( 'add_term_relationship', [ __CLASS__, 'before_taxonomy_relationship' ], 40, 3 );
+        add_action( 'delete_term_relationships', [ __CLASS__, 'before_taxonomy_relationship' ], 40, 3 );
+        add_action( 'set_object_terms', [ __CLASS__, 'taxonomy_relationships_changed' ], 40, 6 );
+        add_action( 'deleted_term_relationships', [ __CLASS__, 'taxonomy_relationships_removed' ], 40, 3 );
+        add_action( 'edited_term_taxonomy', [ __CLASS__, 'taxonomy_count_changed' ], 40, 2 );
+        add_action( 'edit_terms', [ __CLASS__, 'before_taxonomy_edit' ], 40, 3 );
         add_action( 'before_delete_post', [ __CLASS__, 'post_deleted' ], 40, 2 );
         add_action( 'created_term', [ __CLASS__, 'term_changed' ], 40, 3 );
         add_action( 'edited_term', [ __CLASS__, 'term_changed' ], 40, 3 );
@@ -71,6 +80,145 @@ final class GML_Resource_Manifest_Manager {
         self::add_dirty( $resource->get_key() );
     }
 
+    /** Fail before the source UPDATE if its known archive dependencies cannot be fenced. */
+    public static function before_post_taxonomy_change( $id, $data ) {
+        $post = get_post( (int) $id );
+        if ( ! $post instanceof WP_Post || ( $post->post_status !== 'publish' && ( $data['post_status'] ?? '' ) !== 'publish' ) ) return;
+        self::taxonomy_require( self::invalidate_post_archives( $post ) );
+    }
+    public static function post_taxonomy_archives_changed( $new, $old, $post ) {
+        if ( ! $post instanceof WP_Post || ( $new !== 'publish' && $old !== 'publish' ) ) return true;
+        return self::invalidate_post_archives( $post );
+    }
+    private static function invalidate_post_archives( WP_Post $post ) {
+        global $wpdb;
+        $taxonomies = array_keys( array_filter( get_object_taxonomies( $post->post_type, 'objects' ), static function( $tax ) { return ! empty( $tax->public ); } ) );
+        if ( ! $taxonomies ) return true;
+        $wpdb->last_error = '';
+        $terms = wp_get_object_terms( $post->ID, $taxonomies );
+        if ( is_wp_error( $terms ) || $wpdb->last_error !== '' ) {
+            $key = 'post:' . sanitize_key( $post->post_type ) . ':' . (int) $post->ID;
+            self::taxonomy_hint( $key );
+            return self::taxonomy_failure( $key, 'gml_taxonomy_lookup' );
+        }
+        return self::invalidate_taxonomy_archives( $terms );
+    }
+    public static function before_taxonomy_relationship( $id, $tt_ids, $taxonomy ) {
+        self::taxonomy_require( self::taxonomy_relationships_removed( $id, (array) $tt_ids, $taxonomy ) );
+    }
+    public static function taxonomy_relationships_changed( $id, $terms, $tt_ids, $taxonomy, $append, $old_tt_ids ) {
+        unset( $terms, $append );
+        return self::taxonomy_relationships_removed( $id, array_unique( array_merge( (array) $tt_ids, (array) $old_tt_ids ) ), $taxonomy );
+    }
+    public static function taxonomy_relationships_removed( $id, $tt_ids, $taxonomy ) {
+        global $wpdb;
+        if ( get_post_status( $id ) !== 'publish' ) return true;
+        $tax = get_taxonomy( $taxonomy );
+        if ( ! $tax || empty( $tax->public ) ) return true;
+        $terms = [];
+        foreach ( (array) $tt_ids as $tt_id ) {
+            $wpdb->last_error = '';
+            $term = get_term_by( 'term_taxonomy_id', (int) $tt_id, $taxonomy );
+            if ( $wpdb->last_error !== '' || ! $term instanceof WP_Term ) {
+                self::taxonomy_hint( 'post:' . sanitize_key( get_post_type( $id ) ) . ':' . (int) $id );
+                return self::taxonomy_failure( 'term:' . sanitize_key( $taxonomy ), 'gml_taxonomy_lookup' );
+            }
+            $terms[] = $term;
+        }
+        return self::invalidate_taxonomy_archives( $terms );
+    }
+    /** Count flushes can run long after relationships changed (imports/deferred counts). */
+    public static function taxonomy_count_changed( $tt_id, $taxonomy ) {
+        global $wpdb;
+        $tax = get_taxonomy( $taxonomy );
+        if ( ! $tax || empty( $tax->public ) ) return true;
+        $wpdb->last_error = '';
+        $term = get_term_by( 'term_taxonomy_id', (int) $tt_id, $taxonomy );
+        if ( $wpdb->last_error !== '' || ! $term instanceof WP_Term ) return self::taxonomy_failure( 'term:' . sanitize_key( $taxonomy ), 'gml_taxonomy_lookup' );
+        return self::invalidate_taxonomy_archives( [ $term ] );
+    }
+    public static function before_taxonomy_edit( $id, $taxonomy, $args = [] ) {
+        global $wpdb;
+        $tax = get_taxonomy( $taxonomy );
+        if ( ! $tax || empty( $tax->public ) ) return;
+        $wpdb->last_error = '';
+        $term = get_term( (int) $id, $taxonomy );
+        if ( $wpdb->last_error !== '' || ! $term instanceof WP_Term ) { self::taxonomy_require( self::taxonomy_failure( 'term:' . $taxonomy . ':' . (int) $id, 'gml_taxonomy_lookup' ) ); return; }
+        $route_changed = ( isset( $args['parent'] ) && (int) $args['parent'] !== (int) $term->parent ) || ( isset( $args['slug'] ) && $args['slug'] !== $term->slug );
+        self::$taxonomy_route_edits[$taxonomy . ':' . $id] = $route_changed;
+        self::taxonomy_require( self::invalidate_taxonomy_archives( [ $term ], $route_changed ) );
+    }
+    private static function taxonomy_require( $result ) {
+        if ( is_wp_error( $result ) ) wp_die( esc_html__( 'The archive inventory could not be invalidated. This source operation was stopped before its write; retry after database recovery.', 'gml-translate' ), '', [ 'response' => 503 ] );
+    }
+    private static function taxonomy_failure( $key, $code ) {
+        $error = new WP_Error( $code, 'Archive inventory invalidation needs recovery.' );
+        self::record_failure( $key, $error, 'taxonomy_invalidation' );
+        self::schedule_inventory();
+        return $error;
+    }
+    /** Reuse the CAS dirty list, keeping overflow authoritative in stale manifest rows. */
+    private static function taxonomy_hint( $key ) {
+        $deferred = false;
+        $ok = self::mutate_dirty( static function( $dirty ) use ( $key, &$deferred ) {
+            if ( ! in_array( $key, $dirty, true ) ) { if ( count( $dirty ) < 200 - GML_Resource_Backfill::BATCH ) $dirty[] = $key; else $deferred = true; }
+            return $dirty;
+        } );
+        self::schedule_dirty();
+        if ( $deferred || ! $ok ) self::schedule_inventory();
+        return $ok;
+    }
+    private static function invalidate_taxonomy_archives( array $terms, $descendants = false ) {
+        global $wpdb;
+        $resources = []; $roots = [];
+        foreach ( $terms as $term ) {
+            if ( ! $term instanceof WP_Term ) continue;
+            $roots[$term->taxonomy][] = (int) $term->term_id;
+            $seen = []; $current = $term;
+            while ( $current instanceof WP_Term ) {
+                if ( isset( $seen[$current->term_id] ) ) return self::taxonomy_failure( 'term:' . $term->taxonomy . ':' . $term->term_id, 'gml_taxonomy_hierarchy' );
+                $seen[$current->term_id] = true;
+                $wpdb->last_error = '';
+                $r = GML_Resource_Identity::for_term( $current );
+                if ( $wpdb->last_error !== '' || ! $r ) return self::taxonomy_failure( 'term:' . $term->taxonomy . ':' . $term->term_id, 'gml_taxonomy_lookup' );
+                $resources[$r->get_key()] = $r;
+                if ( ! $current->parent ) break;
+                $wpdb->last_error = '';
+                $current = get_term( (int) $current->parent, $term->taxonomy );
+                if ( $wpdb->last_error !== '' || ! $current instanceof WP_Term ) return self::taxonomy_failure( 'term:' . $term->taxonomy . ':' . $term->term_id, 'gml_taxonomy_lookup' );
+            }
+        }
+        // Route edits affect known descendant URLs as well as the old/new ancestors.
+        if ( $descendants ) foreach ( $roots as $taxonomy => $ids ) {
+            $cursor = 0; $table = GML_Resource_Manifest_Store::manifest_table();
+            do {
+                $rows = $wpdb->get_results( $wpdb->prepare( "SELECT id,object_id FROM $table WHERE resource_type='term' AND taxonomy=%s AND id>%d ORDER BY id LIMIT 128", $taxonomy, $cursor ) );
+                if ( $wpdb->last_error !== '' ) return self::taxonomy_failure( 'term:' . $taxonomy, 'gml_taxonomy_lookup' );
+                foreach ( $rows as $row ) {
+                    $cursor = (int) $row->id; $wpdb->last_error = '';
+                    $term = get_term( (int) $row->object_id, $taxonomy );
+                    if ( $wpdb->last_error !== '' ) return self::taxonomy_failure( 'term:' . $taxonomy, 'gml_taxonomy_lookup' );
+                    if ( ! $term instanceof WP_Term ) continue;
+                    $ancestors = get_ancestors( $term->term_id, $taxonomy, 'taxonomy' );
+                    if ( $wpdb->last_error !== '' ) return self::taxonomy_failure( 'term:' . $taxonomy, 'gml_taxonomy_lookup' );
+                    if ( array_intersect( $ids, $ancestors ) ) { $r = GML_Resource_Identity::for_term( $term ); if ( $r ) $resources[$r->get_key()] = $r; }
+                }
+            } while ( count( $rows ) === 128 );
+        }
+        $failure = null;
+        foreach ( $resources as $key => $resource ) {
+            $row = GML_Resource_Manifest_Store::get_by_key( $key );
+            if ( $wpdb->last_error !== '' ) return self::taxonomy_failure( $key, 'gml_taxonomy_lookup' );
+            if ( ! $row ) continue;
+            $hinted = self::taxonomy_hint( $key );
+            $invalidated = GML_Resource_Manifest_Store::mark_stale( $resource );
+            if ( ! $invalidated ) GML_Page_Cache::invalidate_resources( [ (int) $row->id ] );
+            if ( ! $hinted || ! $invalidated ) $failure = self::taxonomy_failure( $key, 'gml_taxonomy_invalidation' );
+            else delete_transient( 'gml_manifest_retry_' . md5( $key ) );
+        }
+        return $failure ?: true;
+    }
+
     public static function term_changed( $term_id, $tt_id = 0, $taxonomy = '' ) {
         unset( $tt_id );
         self::invalidate_permanent_redirects();
@@ -79,6 +227,11 @@ final class GML_Resource_Manifest_Manager {
         GML_Resource_Manifest_Store::mark_stale( $resource );
         delete_transient( 'gml_manifest_retry_' . md5( $resource->get_key() ) );
         self::add_dirty( $resource->get_key() );
+        $route_key = $taxonomy . ':' . $term_id;
+        $route_changed = ! empty( self::$taxonomy_route_edits[$route_key] );
+        unset( self::$taxonomy_route_edits[$route_key] );
+        $term = get_term( (int) $term_id, $taxonomy );
+        if ( $term instanceof WP_Term ) self::invalidate_taxonomy_archives( [ $term ], $route_changed );
     }
 
     public static function term_deleted( $term_id, $taxonomy = '' ) {
@@ -219,7 +372,7 @@ final class GML_Resource_Manifest_Manager {
         // Check a bounded page of manifest IDs, including complete rows whose
         // stored language snapshots still point to a different generation.
         $rows = $wpdb->get_results( $wpdb->prepare(
-            "SELECT m.id,m.resource_key,m.discovery_state,m.global_generation,
+            "SELECT m.id,m.resource_key,m.resource_type,m.source_revision,m.discovery_state,m.global_generation,
                     (SELECT COUNT(*) FROM $readiness r WHERE r.resource_id=m.id
                      AND r.target_lang IN ($placeholders) AND r.manifest_generation=m.manifest_generation
                      AND r.global_generation=m.global_generation) AS matching_languages
@@ -237,6 +390,15 @@ final class GML_Resource_Manifest_Manager {
             $outdated = $row->discovery_state === 'complete' && (
                 (int) $row->global_generation !== $global || (int) $row->matching_languages !== count( $languages )
             );
+            if ( $row->discovery_state === 'complete' && $row->resource_type === 'term' ) {
+                $wpdb->last_error = '';
+                $live = GML_Resource_Identity::resolve( $row->resource_key );
+                if ( $wpdb->last_error !== '' ) { self::schedule_inventory(); return; }
+                if ( $live && $row->source_revision !== $live->get_source_revision() ) {
+                    if ( ! GML_Resource_Manifest_Store::mark_stale( $live ) ) { self::taxonomy_failure( $row->resource_key, 'gml_taxonomy_invalidation' ); return; }
+                    $outdated = true;
+                }
+            }
             if ( ( $incomplete || $outdated ) && ! isset( $dirty[ $row->resource_key ] ) ) {
                 if ( ! self::add_dirty( $row->resource_key ) ) {
                     self::schedule_inventory();
@@ -337,9 +499,14 @@ final class GML_Resource_Manifest_Manager {
                 $retry_key = 'gml_manifest_retry_' . md5( $key );
                 $retry = $retries[ $key ];
                 $attempt_snapshot = [];
-                $result = $discovery->discover( $key, '', $attempt_snapshot );
+                $dependency = true;
+                if ( preg_match( '/^(?:post:[^:]+|role:(?:front_page|posts_page)):(\d+)$/D', $key, $matches ) ) {
+                    $post = get_post( (int) $matches[1] );
+                    if ( $post instanceof WP_Post ) $dependency = self::invalidate_post_archives( $post );
+                }
+                $result = is_wp_error( $dependency ) ? $dependency : $discovery->discover( $key, '', $attempt_snapshot );
                 $row = GML_Resource_Manifest_Store::get_by_key( $key );
-                $terminal = $row && in_array( $row->discovery_state, [ 'excluded', 'permanent_redirect' ], true );
+                $terminal = ! is_wp_error( $dependency ) && $row && in_array( $row->discovery_state, [ 'excluded', 'permanent_redirect' ], true );
                 if ( $result !== true && ! $terminal ) {
                     self::add_dirty( $key );
                     self::record_failure( $key, $result );
