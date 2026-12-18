@@ -218,7 +218,8 @@ class GML_Translation_Output_Buffer {
                 // hreflang. A generation bump invalidates them whenever content
                 // or translation state changes, including Redis-backed caches.
                 if ( $use_page_cache && $page_cache_key && $this->html_is_cache_safe( $result )
-                    && apply_filters( 'gml_resource_cache_can_store', true ) ) {
+                    && apply_filters( 'gml_resource_cache_can_store', true )
+                    && ( apply_filters( 'gml_translation_frontend_enqueue', true ) || $this->translation_is_index_ready( $translated ) ) ) {
                     set_transient( $page_cache_key, $result, HOUR_IN_SECONDS );
                 }
 

@@ -3,6 +3,7 @@
 if ( ! defined( 'ABSPATH' ) ) exit;
 final class GML_Cache_Proof {
     const META = 'gml-cache-proof';
+    const VERSION = 2;
     private static $sealed = false;
     public static function register_hooks() {
         add_filter( 'gml_resource_cache_render_start', [ __CLASS__, 'start' ], 10, 2 );
@@ -69,9 +70,9 @@ final class GML_Cache_Proof {
         if ( ! $resource ) return $html;
         $after = self::snapshot( $resource, $before['lang'], $before['url'] );
         if ( $before !== $after ) return $html;
-        $fields = self::fields( $html, false );
+        $fields = self::fields( $html, false, $reason, ! empty( $before['indexable'] ) );
         if ( ! $fields ) return $html;
-        $payload = [ 'v' => 1, 'snapshot' => $before, 'fields' => $fields, 'rendered_at' => time() ];
+        $payload = [ 'v' => self::VERSION, 'snapshot' => $before, 'fields' => $fields, 'rendered_at' => time() ];
         $json = wp_json_encode( $payload );
         $token = base64_encode( $json ) . '.' . hash_hmac( 'sha256', $json, wp_salt( 'auth' ) );
         $marker = '<meta name="' . self::META . '" content="' . esc_attr( $token ) . '">';
@@ -87,7 +88,7 @@ final class GML_Cache_Proof {
         return self::$sealed ? $result : $html;
     }
     /** Normalize text, not its meaning. DOM changes/minification that change data fail closed. */
-    public static function fields( $html, $allow_proof = true, &$reason = null ) {
+    public static function fields( $html, $allow_proof = true, &$reason = null, $canonical_required = true ) {
         $reason = '';
         if ( strlen( $html ) > 2097152 || ! class_exists( 'DOMDocument' ) ) { $reason = 'html_limit_or_dom_unavailable'; return null; }
         $previous = libxml_use_internal_errors( true );
@@ -96,7 +97,7 @@ final class GML_Cache_Proof {
         libxml_clear_errors(); libxml_use_internal_errors( $previous );
         if ( ! $loaded ) { $reason = 'html_parse_failed'; return null; }
         $xpath = new DOMXPath( $dom );
-        $text = static function( $value ) { return trim( preg_replace( '/\s+/u', ' ', html_entity_decode( $value, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) ) ); };
+        $text = static function( $value ) { return trim( preg_replace( '/[\x09\x0a\x0c\x0d\x20]+/u', ' ', $value ), " \t\n\r\f" ); };
         $titles = $xpath->query( '/html/head/title' );
         $roots = $dom->getElementsByTagName( 'html' );
         $bodies = $dom->getElementsByTagName( 'body' );
@@ -116,13 +117,54 @@ final class GML_Cache_Proof {
             if ( strtolower( $tag->getAttribute( 'rel' ) ) === 'canonical' ) $canonical[] = $tag->getAttribute( 'href' );
         }
         if ( count( $description ) > 1 ) { $reason = 'description_cardinality'; return null; }
-        if ( count( $canonical ) !== 1 ) { $reason = 'canonical_cardinality'; return null; }
+        if ( count( $canonical ) > 1 || ( $canonical_required && count( $canonical ) !== 1 ) ) { $reason = 'canonical_cardinality'; return null; }
         foreach ( $xpath->query( '//script|//style|//noscript' ) as $node ) $node->parentNode->removeChild( $node );
+        $body_digest = self::body_digest( $bodies->item( 0 ) );
+        if ( $body_digest === null ) { $reason = 'body_structure_or_encoding'; return null; }
         return [ 'lang' => strtolower( str_replace( '_', '-', $roots->item( 0 )->getAttribute( 'lang' ) ) ),
             'title' => $text( $titles->item( 0 )->textContent ), 'description' => $description,
-            'robots' => $robots, 'canonical' => $canonical[0],
-            'body_digest' => hash( 'sha256', $text( $bodies->item( 0 )->textContent ) ) ];
+            'robots' => $robots, 'canonical' => $canonical[0] ?? '',
+            'body_digest' => $body_digest ];
     }
+    /** DOM has already decoded entities. Keep inline word boundaries and exact preformatted text. */
+    private static function body_digest( DOMNode $body ) {
+        $parts = []; $flow = ''; $ok = true;
+        $flush = static function() use ( &$parts, &$flow, &$ok ) {
+            $text = preg_replace( '/[\x09\x0a\x0c\x0d\x20]+/u', ' ', $flow );
+            if ( $text === null ) { $ok = false; return; }
+            $text = trim( $text, " \t\n\r\f" );
+            if ( $text !== '' ) $parts[] = [ 'text', $text ];
+            $flow = '';
+        };
+        $blocks = array_fill_keys( explode( ' ', 'address article aside blockquote body br caption center dd details dialog div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li main menu nav ol p section summary table tbody td tfoot th thead tr ul' ), true );
+        $walk = null;
+        $walk = static function( DOMNode $node, $depth = 0, $svg = false, $svg_text = false ) use ( &$walk, &$flow, &$parts, &$ok, $flush, $blocks ) {
+            if ( ! $ok || $depth > 256 ) { $ok = false; return; }
+            if ( $node->nodeType === XML_TEXT_NODE || $node->nodeType === XML_CDATA_SECTION_NODE ) {
+                if ( ! $svg || $svg_text || trim( $node->nodeValue ) !== '' ) $flow .= $node->nodeValue;
+                return;
+            }
+            if ( ! $node instanceof DOMElement ) return;
+            $tag = strtolower( $node->nodeName );
+            if ( in_array( $tag, [ 'script', 'style', 'noscript' ], true ) ) return;
+            $svg = $svg || $tag === 'svg';
+            $svg_text = $svg_text || ( $svg && in_array( $tag, [ 'title', 'desc', 'text', 'tspan', 'textpath' ], true ) );
+            $style = $node->getAttribute( 'style' );
+            if ( in_array( $tag, [ 'pre', 'textarea' ], true ) || preg_match( '/(?:^|;)\s*white-space\s*:\s*(?:pre(?:-wrap|-line)?|break-spaces)\b/i', $style ) ) {
+                $flush(); $parts[] = [ 'pre', $node->textContent ]; return;
+            }
+            $block = isset( $blocks[$tag] ) || ( $svg && in_array( $tag, [ 'svg', 'symbol', 'title', 'desc', 'text' ], true ) );
+            if ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:inline(?:-block|-flex|-grid)?|contents)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = false;
+            elseif ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:block|flex|grid|list-item|table)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = true;
+            if ( $block ) $flush();
+            foreach ( $node->childNodes as $child ) $walk( $child, $depth + 1, $svg, $svg_text );
+            if ( $block ) $flush();
+        };
+        $walk( $body ); $flush();
+        $json = $ok ? json_encode( $parts, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) : false;
+        return is_string( $json ) ? hash( 'sha256', $json ) : null;
+    }
+
     public static function verify( $html, array $expected, $header_robots = '', &$diagnostic = null ) {
         $diagnostic = [ 'observed_at' => time() ];
         if ( strlen( $html ) > 2097152 ) return 'oversize_html';
@@ -131,20 +173,25 @@ final class GML_Cache_Proof {
         libxml_clear_errors(); libxml_use_internal_errors( $previous );
         $tokens = [];
         foreach ( $dom->getElementsByTagName( 'meta' ) as $tag ) if ( strtolower( $tag->getAttribute( 'name' ) ) === self::META ) $tokens[] = $tag->getAttribute( 'content' );
-        if ( count( $tokens ) !== 1 ) return 'missing_render_proof';
+        if ( count( $tokens ) !== 1 ) {
+            $diagnostic['proof_count'] = min( 2, count( $tokens ) );
+            $diagnostic['proof_state'] = $tokens ? 'multiple' : 'absent';
+            if ( ! self::fields( $html, true, $reason, ! empty( $expected['indexable'] ) ) ) $diagnostic['extraction_reason'] = $reason;
+            return 'missing_render_proof';
+        }
         $parts = explode( '.', $tokens[0] );
         if ( count( $parts ) !== 2 ) return 'invalid_render_proof';
         $json = base64_decode( $parts[0], true );
         if ( ! is_string( $json ) || ! hash_equals( hash_hmac( 'sha256', $json, wp_salt( 'auth' ) ), $parts[1] ) ) return 'invalid_render_signature';
         $payload = json_decode( $json, true );
-        if ( ! is_array( $payload ) || ( $payload['v'] ?? 0 ) !== 1 ) return 'old_render_version';
+        if ( ! is_array( $payload ) || ( $payload['v'] ?? 0 ) !== self::VERSION ) return 'old_render_version';
         if ( isset( $payload['rendered_at'] ) && is_int( $payload['rendered_at'] ) ) $diagnostic['rendered_at'] = $payload['rendered_at'];
         if ( ( $payload['snapshot'] ?? null ) !== $expected ) {
             $diagnostic['signed_snapshot_digest'] = hash( 'sha256', wp_json_encode( $payload['snapshot'] ?? null ) );
             $diagnostic['expected_snapshot_digest'] = hash( 'sha256', wp_json_encode( $expected ) );
             return 'old_render_version';
         }
-        $fields = self::fields( $html, true, $reason );
+        $fields = self::fields( $html, true, $reason, ! empty( $expected['indexable'] ) );
         if ( ! $fields || $fields !== ( $payload['fields'] ?? null ) ) {
             if ( ! $fields ) $diagnostic['extraction_reason'] = $reason;
             else foreach ( [ 'lang','title','description','robots','canonical','body_digest' ] as $key ) {
@@ -158,7 +205,7 @@ final class GML_Cache_Proof {
         }
         $lang = strtolower( str_replace( '_', '-', $expected['lang'] ) );
         if ( $fields['lang'] !== $lang && strpos( $fields['lang'], $lang . '-' ) !== 0 ) return 'wrong_language';
-        if ( ! self::same_url( $fields['canonical'], $expected['url'] ) || $fields['title'] === '' ) return 'wrong_canonical_or_title';
+        if ( $fields['title'] === '' || ( $fields['canonical'] === '' ? ! empty( $expected['indexable'] ) : ! self::same_url( $fields['canonical'], $expected['url'] ) ) ) return 'wrong_canonical_or_title';
         $noindex = preg_match( '/\b(?:noindex|none)\b/i', implode( ',', $fields['robots'] ) . ',' . $header_robots );
         if ( (bool) $noindex === (bool) $expected['indexable'] ) return 'robots_policy_mismatch';
         return '';
@@ -168,7 +215,16 @@ final class GML_Cache_Proof {
         $safe = [];
         foreach ( [ 'rendered_at', 'observed_at' ] as $key ) if ( isset( $value[$key] ) && is_int( $value[$key] ) && $value[$key] > 0 ) $safe[$key] = $value[$key];
         foreach ( [ 'signed_snapshot_digest', 'expected_snapshot_digest' ] as $key ) if ( is_string( $value[$key] ?? null ) && preg_match( '/^[a-f0-9]{64}$/D', $value[$key] ) ) $safe[$key] = $value[$key];
-        if ( in_array( $value['extraction_reason'] ?? '', [ 'html_limit_or_dom_unavailable', 'html_parse_failed', 'document_structure', 'title_cardinality', 'description_cardinality', 'canonical_cardinality' ], true ) ) $safe['extraction_reason'] = $value['extraction_reason'];
+        if ( in_array( $value['extraction_reason'] ?? '', [ 'html_limit_or_dom_unavailable', 'html_parse_failed', 'document_structure', 'title_cardinality', 'description_cardinality', 'canonical_cardinality', 'body_structure_or_encoding' ], true ) ) $safe['extraction_reason'] = $value['extraction_reason'];
+        if ( isset( $value['proof_count'] ) && is_int( $value['proof_count'] ) && $value['proof_count'] >= 0 && $value['proof_count'] <= 2 ) $safe['proof_count'] = $value['proof_count'];
+        if ( in_array( $value['proof_state'] ?? '', [ 'absent', 'multiple' ], true ) ) $safe['proof_state'] = $value['proof_state'];
+        if ( in_array( $value['url_kind'] ?? '', [ 'current', 'historical' ], true ) ) $safe['url_kind'] = $value['url_kind'];
+        if ( in_array( $value['redirect_kind'] ?? '', [ 'local', 'foreign' ], true ) ) $safe['redirect_kind'] = $value['redirect_kind'];
+        if ( is_int( $value['http_status'] ?? null ) && $value['http_status'] >= 100 && $value['http_status'] <= 599 ) $safe['http_status'] = $value['http_status'];
+        foreach ( [ 'path', 'redirect_path' ] as $key ) {
+            $path = $value[$key] ?? null;
+            if ( is_string( $path ) && strlen( $path ) <= 240 && preg_match( '~^/(?!/)[^?\x23\x00-\x20\x7f]*$~D', $path ) ) $safe[$key] = $path;
+        }
         foreach ( [ 'lang','title','description','robots','canonical','body_digest' ] as $key ) {
             $item = $value['differences'][$key] ?? [];
             if ( is_array( $item ) && is_string( $item['signed_digest'] ?? null ) && is_string( $item['observed_digest'] ?? null ) && preg_match( '/^[a-f0-9]{64}$/D', $item['signed_digest'] ) && preg_match( '/^[a-f0-9]{64}$/D', $item['observed_digest'] ) ) $safe['differences'][$key] = array_intersect_key( $item, array_flip( [ 'signed_digest','observed_digest' ] ) );
