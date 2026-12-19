@@ -146,6 +146,17 @@ final class GML_Resource_Manifest_Manager {
         if ( $wpdb->last_error !== '' || ! $term instanceof WP_Term ) { self::taxonomy_require( self::taxonomy_failure( 'term:' . $taxonomy . ':' . (int) $id, 'gml_taxonomy_lookup' ) ); return; }
         $route_changed = ( isset( $args['parent'] ) && (int) $args['parent'] !== (int) $term->parent ) || ( isset( $args['slug'] ) && $args['slug'] !== $term->slug );
         self::$taxonomy_route_edits[$taxonomy . ':' . $id] = $route_changed;
+        // The post-write hook may fail before it can resolve the new ancestry.
+        // Fence prospective ancestors now, without invalidating their other descendants.
+        if ( isset( $args['parent'] ) && (int) $args['parent'] > 0 && (int) $args['parent'] !== (int) $term->parent ) {
+            $wpdb->last_error = '';
+            $parent = get_term( (int) $args['parent'], $taxonomy );
+            if ( $wpdb->last_error !== '' || ! $parent instanceof WP_Term ) {
+                self::taxonomy_require( self::taxonomy_failure( 'term:' . $taxonomy . ':' . (int) $id, 'gml_taxonomy_lookup' ) );
+                return;
+            }
+            self::taxonomy_require( self::invalidate_taxonomy_archives( [ $parent ] ) );
+        }
         self::taxonomy_require( self::invalidate_taxonomy_archives( [ $term ], $route_changed ) );
     }
     private static function taxonomy_require( $result ) {
@@ -174,18 +185,23 @@ final class GML_Resource_Manifest_Manager {
         foreach ( $terms as $term ) {
             if ( ! $term instanceof WP_Term ) continue;
             $roots[$term->taxonomy][] = (int) $term->term_id;
-            $seen = []; $current = $term;
+            $seen = []; $family = []; $current = $term;
             while ( $current instanceof WP_Term ) {
                 if ( isset( $seen[$current->term_id] ) ) return self::taxonomy_failure( 'term:' . $term->taxonomy . ':' . $term->term_id, 'gml_taxonomy_hierarchy' );
                 $seen[$current->term_id] = true;
-                $wpdb->last_error = '';
-                $r = GML_Resource_Identity::for_term( $current );
-                if ( $wpdb->last_error !== '' || ! $r ) return self::taxonomy_failure( 'term:' . $term->taxonomy . ':' . $term->term_id, 'gml_taxonomy_lookup' );
-                $resources[$r->get_key()] = $r;
+                $family[] = $current;
                 if ( ! $current->parent ) break;
                 $wpdb->last_error = '';
                 $current = get_term( (int) $current->parent, $term->taxonomy );
                 if ( $wpdb->last_error !== '' || ! $current instanceof WP_Term ) return self::taxonomy_failure( 'term:' . $term->taxonomy . ':' . $term->term_id, 'gml_taxonomy_lookup' );
+            }
+            // Validate the ancestry before WordPress builds a hierarchical URL;
+            // get_term_link() can otherwise produce a partial path after a read error.
+            foreach ( $family as $member ) {
+                $wpdb->last_error = '';
+                $r = GML_Resource_Identity::for_term( $member );
+                if ( $wpdb->last_error !== '' || ! $r ) return self::taxonomy_failure( 'term:' . $term->taxonomy . ':' . $term->term_id, 'gml_taxonomy_lookup' );
+                $resources[$r->get_key()] = $r;
             }
         }
         // Route edits affect known descendant URLs as well as the old/new ancestors.
@@ -201,7 +217,11 @@ final class GML_Resource_Manifest_Manager {
                     if ( ! $term instanceof WP_Term ) continue;
                     $ancestors = get_ancestors( $term->term_id, $taxonomy, 'taxonomy' );
                     if ( $wpdb->last_error !== '' ) return self::taxonomy_failure( 'term:' . $taxonomy, 'gml_taxonomy_lookup' );
-                    if ( array_intersect( $ids, $ancestors ) ) { $r = GML_Resource_Identity::for_term( $term ); if ( $r ) $resources[$r->get_key()] = $r; }
+                    if ( array_intersect( $ids, $ancestors ) ) {
+                        $r = GML_Resource_Identity::for_term( $term );
+                        if ( $wpdb->last_error !== '' || ! $r ) return self::taxonomy_failure( 'term:' . $taxonomy, 'gml_taxonomy_lookup' );
+                        $resources[$r->get_key()] = $r;
+                    }
                 }
             } while ( count( $rows ) === 128 );
         }
@@ -221,17 +241,36 @@ final class GML_Resource_Manifest_Manager {
 
     public static function term_changed( $term_id, $tt_id = 0, $taxonomy = '' ) {
         unset( $tt_id );
+        global $wpdb;
         self::invalidate_permanent_redirects();
-        $resource = GML_Resource_Identity::for_term( (int) $term_id, (string) $taxonomy );
-        if ( ! $resource ) return;
-        GML_Resource_Manifest_Store::mark_stale( $resource );
-        delete_transient( 'gml_manifest_retry_' . md5( $resource->get_key() ) );
-        self::add_dirty( $resource->get_key() );
+        $tax = get_taxonomy( $taxonomy );
+        if ( ! $tax || empty( $tax->public ) ) return;
+        $key = 'term:' . sanitize_key( $taxonomy ) . ':' . (int) $term_id;
+        $wpdb->last_error = '';
+        $term = get_term( (int) $term_id, $taxonomy );
+        if ( $wpdb->last_error !== '' || ! $term instanceof WP_Term ) {
+            self::taxonomy_hint( $key );
+            self::taxonomy_failure( $key, 'gml_taxonomy_lookup' );
+            return;
+        }
         $route_key = $taxonomy . ':' . $term_id;
         $route_changed = ! empty( self::$taxonomy_route_edits[$route_key] );
         unset( self::$taxonomy_route_edits[$route_key] );
-        $term = get_term( (int) $term_id, $taxonomy );
-        if ( $term instanceof WP_Term ) self::invalidate_taxonomy_archives( [ $term ], $route_changed );
+        // Existing dependencies must be readable before remembering any new URL.
+        if ( is_wp_error( self::invalidate_taxonomy_archives( [ $term ], $route_changed ) ) ) {
+            self::taxonomy_hint( $key );
+            return;
+        }
+        $wpdb->last_error = '';
+        $resource = GML_Resource_Identity::for_term( $term );
+        if ( $wpdb->last_error !== '' || ! $resource ) {
+            self::taxonomy_hint( $key );
+            self::taxonomy_failure( $key, 'gml_taxonomy_lookup' );
+            return;
+        }
+        GML_Resource_Manifest_Store::mark_stale( $resource );
+        delete_transient( 'gml_manifest_retry_' . md5( $key ) );
+        self::add_dirty( $key );
     }
 
     public static function term_deleted( $term_id, $taxonomy = '' ) {
@@ -498,19 +537,27 @@ final class GML_Resource_Manifest_Manager {
                 if ( ! GML_Atomic_Option_Lock::refresh( GML_Resource_Backfill::LOCK, $token, 180 ) ) break;
                 $retry_key = 'gml_manifest_retry_' . md5( $key );
                 $retry = $retries[ $key ];
-                $attempt_snapshot = [];
-                $dependency = true;
-                if ( preg_match( '/^(?:post:[^:]+|role:(?:front_page|posts_page)):(\d+)$/D', $key, $matches ) ) {
+                // Own the pre-attempt tuple even when dependency/identity lookup
+                // fails before discovery can return its attempted/written snapshot.
+                $initial = GML_Resource_Manifest_Store::get_by_key( $key );
+                $attempt_snapshot = GML_Resource_Manifest_Store::snapshot_version( $initial );
+                $dependency = $wpdb->last_error === '' ? true : new WP_Error( 'gml_manifest_read' );
+                if ( ! is_wp_error( $dependency ) && preg_match( '/^(?:post:[^:]+|role:(?:front_page|posts_page)):(\d+)$/D', $key, $matches ) ) {
                     $post = get_post( (int) $matches[1] );
                     if ( $post instanceof WP_Post ) $dependency = self::invalidate_post_archives( $post );
                 }
-                $result = is_wp_error( $dependency ) ? $dependency : $discovery->discover( $key, '', $attempt_snapshot );
+                if ( is_wp_error( $dependency ) ) $result = $dependency;
+                else {
+                    $discovered_snapshot = [];
+                    $result = $discovery->discover( $key, '', $discovered_snapshot );
+                    if ( $discovered_snapshot ) $attempt_snapshot = $discovered_snapshot;
+                }
                 $row = GML_Resource_Manifest_Store::get_by_key( $key );
                 $terminal = ! is_wp_error( $dependency ) && $row && in_array( $row->discovery_state, [ 'excluded', 'permanent_redirect' ], true );
                 if ( $result !== true && ! $terminal ) {
                     self::add_dirty( $key );
                     self::record_failure( $key, $result );
-                    // Only the tuple returned by the attempted write owns its delay.
+                    // Only the tuple read before this attempt or returned by its write owns the delay.
                     // A later read may already belong to a new edit or discovery.
                     $source_changed = $attempt_snapshot !== GML_Resource_Manifest_Store::snapshot_version( $row )
                         || ( is_wp_error( $result ) && $result->get_error_code() === 'gml_resource_changed' );

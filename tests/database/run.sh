@@ -218,7 +218,7 @@ if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
         run_scenario php "$ROOT/manual-publish/review.php" "$review_case"
         expected_scenarios=$((expected_scenarios + 1))
     done
-    for taxonomy_case in flow hierarchy deferred routes status lookup-fault read-fault write-fault dirty-fault after-fault recovery race-edit race-routes race-writers race-fault private fanout; do
+    for taxonomy_case in flow hierarchy deferred routes status lookup-fault read-fault write-fault dirty-fault after-fault recovery race-edit race-routes race-writers race-fault private fanout retry-dependency retry-dependency-sql retry-source-read-sql retry-lookup-race route-after-read-fault route-before-read-fault source-write-fault readiness-write-fault; do
         rm -f "$GML_MANUAL_TEST_BARRIERS"/*
         run_scenario php "$ROOT/taxonomy-sync.php" "$taxonomy_case"
         expected_scenarios=$((expected_scenarios + 1))
