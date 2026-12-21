@@ -72,7 +72,7 @@ final class GML_Cache_Proof {
         if ( $before !== $after ) return $html;
         $fields = self::fields( $html, false, $reason, ! empty( $before['indexable'] ) );
         if ( ! $fields ) return $html;
-        $payload = [ 'v' => self::VERSION, 'snapshot' => $before, 'fields' => $fields, 'rendered_at' => time() ];
+        $payload = [ 'v' => self::VERSION, 'snapshot' => $before, 'fields' => $fields, 'rendered_at' => time(), 'render_id' => wp_generate_uuid4() ];
         $json = wp_json_encode( $payload );
         $token = base64_encode( $json ) . '.' . hash_hmac( 'sha256', $json, wp_salt( 'auth' ) );
         $marker = '<meta name="' . self::META . '" content="' . esc_attr( $token ) . '">';
@@ -85,10 +85,13 @@ final class GML_Cache_Proof {
             return $tag;
         } );
         self::$sealed = is_string( $result ) && $count === 1;
+        if ( self::$sealed ) do_action( 'gml_cache_proof_sealed', $html, $result, $before, $token );
         return self::$sealed ? $result : $html;
     }
     /** Normalize text, not its meaning. DOM changes/minification that change data fail closed. */
-    public static function fields( $html, $allow_proof = true, &$reason = null, $canonical_required = true ) {
+    public static function fields( $html, $allow_proof = true, &$reason = null, $canonical_required = true, &$body_trace = null ) {
+        $trace = func_num_args() >= 5;
+        $body_trace = null;
         $reason = '';
         if ( strlen( $html ) > 2097152 || ! class_exists( 'DOMDocument' ) ) { $reason = 'html_limit_or_dom_unavailable'; return null; }
         $previous = libxml_use_internal_errors( true );
@@ -119,7 +122,7 @@ final class GML_Cache_Proof {
         if ( count( $description ) > 1 ) { $reason = 'description_cardinality'; return null; }
         if ( count( $canonical ) > 1 || ( $canonical_required && count( $canonical ) !== 1 ) ) { $reason = 'canonical_cardinality'; return null; }
         foreach ( $xpath->query( '//script|//style|//noscript' ) as $node ) $node->parentNode->removeChild( $node );
-        $body_digest = self::body_digest( $bodies->item( 0 ) );
+        $body_digest = self::body_digest( $bodies->item( 0 ), $body_trace, $trace );
         if ( $body_digest === null ) { $reason = 'body_structure_or_encoding'; return null; }
         return [ 'lang' => strtolower( str_replace( '_', '-', $roots->item( 0 )->getAttribute( 'lang' ) ) ),
             'title' => $text( $titles->item( 0 )->textContent ), 'description' => $description,
@@ -127,21 +130,24 @@ final class GML_Cache_Proof {
             'body_digest' => $body_digest ];
     }
     /** DOM has already decoded entities. Keep inline word boundaries and exact preformatted text. */
-    private static function body_digest( DOMNode $body ) {
-        $parts = []; $flow = ''; $ok = true;
-        $flush = static function() use ( &$parts, &$flow, &$ok ) {
+    private static function body_digest( DOMNode $body, &$trace = null, $collect = false ) {
+        $parts = []; $flow = ''; $ok = true; $paths = []; $path = '';
+        $flush = static function() use ( &$parts, &$flow, &$ok, &$paths, &$path, $collect ) {
             $text = preg_replace( '/[\x09\x0a\x0c\x0d\x20]+/u', ' ', $flow );
             if ( $text === null ) { $ok = false; return; }
             $text = trim( $text, " \t\n\r\f" );
-            if ( $text !== '' ) $parts[] = [ 'text', $text ];
-            $flow = '';
+            if ( $text !== '' ) { $parts[] = [ 'text', $text ]; if ( $collect ) $paths[] = $path; }
+            $flow = ''; $path = '';
         };
         $blocks = array_fill_keys( explode( ' ', 'address article aside blockquote body br caption center dd details dialog div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li main menu nav ol p section summary table tbody td tfoot th thead tr ul' ), true );
         $walk = null;
-        $walk = static function( DOMNode $node, $depth = 0, $svg = false, $svg_text = false ) use ( &$walk, &$flow, &$parts, &$ok, $flush, $blocks ) {
+        $walk = static function( DOMNode $node, $depth = 0, $svg = false, $svg_text = false ) use ( &$walk, &$flow, &$parts, &$ok, $flush, $blocks, &$paths, &$path, $collect ) {
             if ( ! $ok || $depth > 256 ) { $ok = false; return; }
             if ( $node->nodeType === XML_TEXT_NODE || $node->nodeType === XML_CDATA_SECTION_NODE ) {
-                if ( ! $svg || $svg_text || trim( $node->nodeValue ) !== '' ) $flow .= $node->nodeValue;
+                if ( ! $svg || $svg_text || trim( $node->nodeValue ) !== '' ) {
+                    $flow .= $node->nodeValue;
+                    if ( $collect && $path === '' && trim( $node->nodeValue ) !== '' ) $path = $node->getNodePath();
+                }
                 return;
             }
             if ( ! $node instanceof DOMElement ) return;
@@ -151,7 +157,7 @@ final class GML_Cache_Proof {
             $svg_text = $svg_text || ( $svg && in_array( $tag, [ 'title', 'desc', 'text', 'tspan', 'textpath' ], true ) );
             $style = $node->getAttribute( 'style' );
             if ( in_array( $tag, [ 'pre', 'textarea' ], true ) || preg_match( '/(?:^|;)\s*white-space\s*:\s*(?:pre(?:-wrap|-line)?|break-spaces)\b/i', $style ) ) {
-                $flush(); $parts[] = [ 'pre', $node->textContent ]; return;
+                $flush(); $parts[] = [ 'pre', $node->textContent ]; if ( $collect ) $paths[] = $node->getNodePath(); return;
             }
             $block = isset( $blocks[$tag] ) || ( $svg && in_array( $tag, [ 'svg', 'symbol', 'title', 'desc', 'text' ], true ) );
             if ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:inline(?:-block|-flex|-grid)?|contents)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = false;
@@ -162,6 +168,8 @@ final class GML_Cache_Proof {
         };
         $walk( $body ); $flush();
         $json = $ok ? json_encode( $parts, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) : false;
+        // Optional private inspection uses the exact digest input; it never changes that input.
+        if ( $collect && is_string( $json ) && strlen( $json ) <= 2097152 && count( $parts ) <= 16384 ) $trace = [ 'parts' => $parts, 'paths' => $paths ];
         return is_string( $json ) ? hash( 'sha256', $json ) : null;
     }
 

@@ -26,6 +26,7 @@ php "$ROOT/preflight.php"
 php "$ROOT/../test-format-quality.php"
 php "$ROOT/../test-cache-proof-fields.php"
 php "$ROOT/../test-cache-proof-normalization.php"
+php "$ROOT/../test-cache-proof-inspection.php"
 php "$ROOT/empty-database-preflight.php"
 run_scenario php "$ROOT/upgrade.php"
 run_scenario php "$ROOT/request-context.php" ajax
@@ -198,6 +199,8 @@ run_scenario php "$ROOT/inventory-integrity.php"
 expected_scenarios=$((expected_scenarios + 1))
 # Manual-publish tests exercise the native Translate admin adapter as well as Core.
 if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
+    expected_scenarios=$((expected_scenarios + 1))
+    run_scenario php "$ROOT/cache-proof-capture.php"
     export GML_MANUAL_TEST_BARRIERS="$(mktemp -d)"
     for publication_case in cancel flow queued cas workers inflight late terms permissions fault fields limit provider-busy capture-fault; do
         run_scenario php "$ROOT/manual-publish/first-publication.php" "$publication_case"
