@@ -1,0 +1,13 @@
+# Cross-resource permanent redirects — Core 0.9.38
+
+Local candidate 2026-12-21, consumed by Translate local.9. Source/body hashing and the render-proof signature contract are unchanged.
+
+The existing cache worker accepts an optional resource-cluster version filter. An unchanged ordinary cluster retains its old cursor identity. A migration consumer supplies a fingerprint of the current source relationship, source/target manifests, their render epochs and configuration. A changed target resets earlier-language progress; unavailable metadata follows the existing bounded adapter failure path.
+
+Only the product adapter interprets the existing `permanent_redirect` relationship. It requires a current same-site recorded chain (at most three permanent hops), an independently registered current target identity, and its actual language-specific HTML proof, snapshot, canonical and robots. A response Location is never sufficient. Current 200 fallbacks, temporary/unknown/foreign/cyclic redirects and unverified targets fail closed. Historical-URL removal and same-cluster handling retain their existing contract. Noncanonical stored destinations without the exact canonical target URL hash remain unresolved; no automatic migration/URL repair is added.
+
+Final acknowledgement accepts an optional short transaction guard. The migration callback first takes current locking reads of both manifest URL families and their epoch/configuration options, before establishing an InnoDB consistent-read snapshot. It then re-reads the relationship and version and refreshes the worker lease. No HTTP is performed under these locks. A changed version or lost lease rolls back, preserving the exact outbox token. Transaction/confirmation failures use the existing six-attempt backoff in the cursor; explicit cache retry resets that confirmation counter. Caller-owned transactions are not committed or nested.
+
+Tests extend the existing database runner with explicit positive/negative proof, four-language progress, in-flight changes, independent writer/lock-wait/lease races, guard SQL/commit failure and native manual-preparation preservation. They use synthetic resources, real SQL, bounded mocked transport and blocked real providers. Installed-ZIP OLS and upgrade results belong in the accompanying acceptance report, not in this source note. Production migration intent still needs independent confirmation.
+
+No schema, parallel queue, auto translation, noindex policy, full-site purge or new redirect platform is introduced. The target's cache maintenance remains its own resource operation; stale target HTML is rejected until that operation supplies current public proof. This does not fix the separate production body-digest mismatch, nor authorize any production action.

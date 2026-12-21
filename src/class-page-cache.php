@@ -179,9 +179,23 @@ class GML_Page_Cache {
     }
 
     /** Call only after every exact URL succeeded at every configured external layer. */
-    public static function acknowledge_cluster( $name, $token, $worker = false ) {
+    public static function acknowledge_cluster( $name, $token, $worker = false, $guard = null ) {
         global $wpdb;
         if ( ( ! current_user_can( 'manage_options' ) && ! ( $worker && wp_doing_cron() ) ) || ! preg_match( '/^' . self::CLUSTER_PREFIX . '[1-9][0-9]*$/D', $name ) || ! wp_is_uuid( $token ) ) return false;
+        // Cross-resource consumers recheck their dependency version under locks.
+        // Never join or commit a caller-owned transaction, or hold locks over HTTP.
+        if ( $guard !== null ) {
+            if ( ! is_callable( $guard ) || (string) $wpdb->get_var( 'SELECT @@in_transaction' ) !== '0'
+                || $wpdb->last_error !== '' || false === $wpdb->query( 'START TRANSACTION' ) ) return false;
+            try {
+                if ( call_user_func( $guard ) !== true || $wpdb->last_error !== ''
+                    || ! self::acknowledge_cluster( $name, $token, $worker ) ) {
+                    $wpdb->query( 'ROLLBACK' ); return false;
+                }
+                if ( false === $wpdb->query( 'COMMIT' ) ) { $wpdb->query( 'ROLLBACK' ); return false; }
+                return true;
+            } catch ( Throwable $error ) { $wpdb->query( 'ROLLBACK' ); return false; }
+        }
         // Preserve the verified legacy token as render metadata before its
         // exact-token deletion. A concurrent new mutation still wins the CAS.
         // No queue time is invented for older tokens without a matching epoch.

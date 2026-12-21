@@ -98,7 +98,7 @@ final class GML_Resource_Cache_Worker {
         if ( ! $lease ) return false;
         try {
             $cursor = self::cursor( $id );
-            $cursor['next_due'] = 0; $cursor['state'] = 'pending';
+            $cursor['next_due'] = 0; $cursor['state'] = 'pending'; unset( $cursor['ack_attempts'] );
             foreach ( (array) ( $cursor['providers'] ?? [] ) as $key => $state ) {
                 $cursor['providers'][$key]['next_due'] = 0;
                 $cursor['providers'][$key]['error'] = 'explicit_retry';
@@ -132,7 +132,11 @@ final class GML_Resource_Cache_Worker {
                 update_option( 'gml_resource_cache_rotation', $cluster['option_id'], false );
                 $cursor_id = self::cursor_id( $cluster );
                 $name = self::CURSOR_PREFIX . $cursor_id;
-                $signature = hash( 'sha256', wp_json_encode( [ $cluster['name'], $cluster['token'], $cluster['urls'], array_keys( $adapters ), defined( 'GML_VERSION' ) ? GML_VERSION : '' ] ) );
+                $version = apply_filters( 'gml_resource_cluster_cache_version', null, $cluster, false );
+                if ( $version !== null && ! is_wp_error( $version ) && ( ! is_string( $version ) || strlen( $version ) > 128 ) ) $version = new WP_Error( 'cache_version_unavailable' );
+                $identity = [ $cluster['name'], $cluster['token'], $cluster['urls'], array_keys( $adapters ), defined( 'GML_VERSION' ) ? GML_VERSION : '' ];
+                if ( $version !== null ) $identity[] = is_wp_error( $version ) ? [ 'error', $version->get_error_code() ] : $version;
+                $signature = hash( 'sha256', wp_json_encode( $identity ) );
                 $cursor = self::cursor( $cursor_id );
                 if ( ( $cursor['signature'] ?? '' ) !== $signature ) $cursor = [ 'signature' => $signature, 'token' => $cluster['token'], 'offset' => 0, 'providers' => [], 'first_seen' => time() ];
                 if ( in_array( $cursor['state'] ?? '', [ 'failed', 'blocked_urls', 'blocked_origin' ], true ) ) {
@@ -152,10 +156,11 @@ final class GML_Resource_Cache_Worker {
                         if ( ! GML_Atomic_Option_Lock::refresh( self::LOCK, $lease, 180 ) ) return;
                         $processed++;
                         $cluster['timeout'] = max( 1, min( 3, 44 - ( microtime( true ) - $start ) ) );
-                        try { $result = call_user_func( $adapter, $url, $cluster, $previous ); }
+                        try { $result = is_wp_error( $version ) ? [ 'error' => $version->get_error_code() ] : call_user_func( $adapter, $url, $cluster, $previous ); }
                         catch ( Throwable $error ) { $result = false; }
                         if ( ! GML_Atomic_Option_Lock::refresh( self::LOCK, $lease, 180 ) ) return;
                         if ( ! GML_Page_Cache::token_matches( $cluster['name'], $cluster['token'] ) ) { $ok = false; $cursor = []; break; }
+                        if ( ! is_wp_error( $version ) && apply_filters( 'gml_resource_cluster_cache_version', null, $cluster, false ) !== $version ) { $ok = false; $cursor = []; break; }
                         // Legacy true retains its historical contract, never claims public proof.
                         if ( $result === true ) $result = [ 'state' => 'adapter_confirmed', 'verified_at' => time(), 'scope' => 'adapter_contract_only' ];
                         if ( ! is_array( $result ) || ! in_array( $result['state'] ?? '', [ 'requested', 'verified', 'adapter_confirmed' ], true ) ) {
@@ -185,10 +190,21 @@ final class GML_Resource_Cache_Worker {
                     if ( ! $ok ) break;
                     $offset++; $cursor['offset'] = $offset; $cursor['providers'] = []; $cursor['next_due'] = 0;
                 }
+                $guard = $version === null ? null : static function() use ( $cluster, $version, $lease ) {
+                    return ! is_wp_error( $version ) && apply_filters( 'gml_resource_cluster_cache_version', null, $cluster, true ) === $version
+                        && GML_Atomic_Option_Lock::refresh( self::LOCK, $lease, 180 );
+                };
                 if ( $ok && GML_Atomic_Option_Lock::refresh( self::LOCK, $lease, 180 )
-                    && GML_Page_Cache::acknowledge_cluster( $cluster['name'], $cluster['token'], true ) ) {
+                    && GML_Page_Cache::acknowledge_cluster( $cluster['name'], $cluster['token'], true, $guard ) ) {
                     $completed++; delete_option( $name );
                 } elseif ( $cursor && GML_Page_Cache::token_matches( $cluster['name'], $cluster['token'] ) ) {
+                    if ( $ok && $guard !== null ) {
+                        $attempts = (int) ( $cursor['ack_attempts'] ?? 0 ) + 1;
+                        $cursor['ack_attempts'] = $attempts;
+                        $cursor['state'] = $attempts >= self::MAX_ATTEMPTS ? 'failed' : 'retry';
+                        $cursor['next_due'] = $cursor['state'] === 'failed' ? null : time() + min( 3600, 30 * ( 2 ** min( 7, $attempts - 1 ) ) );
+                        $last_error = [ 'time' => time(), 'resource_id' => $cluster['resource_id'], 'error' => 'cache_confirmation_failed', 'attempts' => $attempts ];
+                    }
                     if ( in_array( $cursor['state'] ?? '', [ 'failed', 'blocked_urls', 'blocked_origin' ], true ) ) $cursor['next_due'] = null;
                     elseif ( empty( $cursor['next_due'] ) ) $cursor['next_due'] = time() + 5;
                     if ( ! self::save_cursor( $cursor_id, $cursor ) ) $write_failed = true;
