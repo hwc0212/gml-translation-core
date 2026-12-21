@@ -46,6 +46,8 @@ add_filter('pre_http_request',static function($pre,$args,$url)use(&$mode,&$calls
  if($mode==='version')GML_Page_Cache::invalidate_resources([(int)GML_Resource_Manifest_Store::get_by_key($r->get_key())->id]);
  return ['response'=>['code'=>200],'headers'=>['content-type'=>'text/html'],'body'=>$sealed,'cookies'=>[]];
 },5,3);
+// Match independent HTTP requests' database option types, not freshly updated PHP-native values.
+wp_cache_flush();
 // Resolve ordinary version metadata before the operation-side-effect assertion.
 GML_Cache_Proof::snapshot($r,'en',get_permalink($id));
 $before=capture_business();$out=GML_Cache_Proof_Capture::run($r,'en');
@@ -63,6 +65,7 @@ foreach(['source-child'=>'','same'=>'','mix'=>'capture_different_response','cach
  gml_db_assert(get_option(GML_Cache_Proof_Capture::LOCK,false)===false,'capture lease released on '.$test);
 }
 $lock=GML_Atomic_Option_Lock::acquire(GML_Cache_Proof_Capture::LOCK,30);$n=$calls;$busy=GML_Cache_Proof_Capture::run($r,'en');gml_db_assert(is_wp_error($busy)&&$busy->get_error_code()==='capture_busy'&&$calls===$n,'concurrent administrator inspection is bounded before issuing HTTP');GML_Atomic_Option_Lock::release(GML_Cache_Proof_Capture::LOCK,$lock);
+$n=$calls;$wpdb->query('START TRANSACTION');$in_tx=GML_Cache_Proof_Capture::run($r,'en');$wpdb->query('ROLLBACK');gml_db_assert(is_wp_error($in_tx)&&$in_tx->get_error_code()==='capture_transaction_open'&&$calls===$n,'capture cannot publish an uncommitted private plan');
 $n=$calls;$fault=static function($q){return strpos($q,'_transient_gml_proof_capture_')!==false && strpos($q,'INSERT')===0?'SELECT gml_capture_injected_missing_column':$q;};$suppress=$wpdb->suppress_errors(true);add_filter('query',$fault);$failed=GML_Cache_Proof_Capture::run($r,'en');remove_filter('query',$fault);$wpdb->suppress_errors($suppress);gml_db_assert(is_wp_error($failed)&&$failed->get_error_code()==='capture_storage_unavailable'&&$calls===$n,'initial private storage failure makes no public request');
 $remaining=$wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s",'%gml_proof_capture_%'));
 gml_db_assert(!$remaining && $unexpected===0,'all private fragments/claim rows are removed and no provider outbound occurs');
