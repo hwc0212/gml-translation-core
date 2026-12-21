@@ -1,6 +1,11 @@
 <?php
 ob_start();
-require __DIR__.'/bootstrap.php';gml_test_product_init();wp_set_current_user(1);
+require __DIR__.'/bootstrap.php';gml_test_product_init();
+if(($argv[1]??'')==='child'){
+ $f=$argv[2];$v=json_decode(file_get_contents($f),true);$r=GML_Resource_Identity::resolve($v['key']);$GLOBALS['wp_query']=new WP_Query(['page_id'=>$r->get_object_id()]);wp_set_current_user(0);http_response_code(200);$_SERVER['REQUEST_URI']=wp_parse_url(get_permalink($r->get_object_id()),PHP_URL_PATH);$_SERVER['HTTP_X_GML_PROOF_CAPTURE']=$v['capture_id'];$_SERVER['HTTP_USER_AGENT']=GML_LiteSpeed_Cache_Adapter::PUBLIC_AGENT;unset($_SERVER['HTTP_COOKIE'],$_SERVER['HTTP_AUTHORIZATION']);
+ GML_Cache_Proof_Capture::register_hooks();$snapshot=GML_Cache_Proof::snapshot($r,'en',get_permalink($r->get_object_id()));$sealed=GML_Cache_Proof::seal($v['html'],$snapshot);$sealed=apply_filters('litespeed_buffer_before',$sealed);$sealed=apply_filters('litespeed_buffer_after',$sealed);file_put_contents($f,$sealed);echo "CHILD_SEALED\n";exit;
+}
+wp_set_current_user(1);
 GML_Installer::activate();update_option('home','http://gml-regression.test');update_option('siteurl','http://gml-regression.test');update_option('permalink_structure','/%postname%/');$wp_rewrite->init();
 update_option('gml_languages',array_map(static function($code){return ['code'=>$code,'enabled'=>true];},['es','de','ru','fr']));update_option('gml_source_lang','en');update_option('blog_public',1);update_option('gml_multilingual_enabled',true);update_option('gml_ai_translation_enabled',true);
 if(!defined('LSCWP_V'))define('LSCWP_V','7.9.4');if(!defined('LITESPEED_ON'))define('LITESPEED_ON',true);if(!defined('LITESPEED_SERVER_TYPE'))define('LITESPEED_SERVER_TYPE','LITESPEED_SERVER_OLS');$_SERVER['SERVER_SOFTWARE']='LiteSpeed';
@@ -27,7 +32,10 @@ add_filter('pre_http_request',static function($pre,$args,$url)use(&$mode,&$calls
  if($mode==='cookie'){$_SERVER['HTTP_COOKIE']='synthetic=1';remove_all_actions('gml_cache_proof_sealed');GML_Cache_Proof_Capture::register_hooks();}
  $fault=static function($q){return strpos($q,'gml_proof_capture_')!==false && (strpos($q,'INSERT')===0 || strpos($q,'UPDATE')===0)?'SELECT gml_capture_injected_missing_column':$q;};
  $suppressed=$GLOBALS['wpdb']->suppress_errors($mode==='record-db-error');if($mode==='record-db-error')add_filter('query',$fault);
- $sealed=GML_Cache_Proof::seal($html,$snapshot);
+ if($mode==='source-child'){
+  $ipc=tempnam(sys_get_temp_dir(),'gml-body-child-');chmod($ipc,0600);file_put_contents($ipc,wp_json_encode(['key'=>$r->get_key(),'capture_id'=>$_SERVER['HTTP_X_GML_PROOF_CAPTURE'],'html'=>$html]));
+  try{$lines=[];$exit=0;exec(escapeshellarg(PHP_BINARY).' '.escapeshellarg(__FILE__).' child '.escapeshellarg($ipc).' 2>&1',$lines,$exit);if($exit!==0||!in_array('CHILD_SEALED',$lines,true))throw new RuntimeException('Isolated receiver failed');$sealed=file_get_contents($ipc);}finally{unlink($ipc);}
+ }else $sealed=GML_Cache_Proof::seal($html,$snapshot);
  if($mode==='record-db-error')remove_filter('query',$fault);$GLOBALS['wpdb']->suppress_errors($suppressed);
  if($mode==='same'){$again=GML_Cache_Proof::seal($html,$snapshot);gml_db_assert($again!==$sealed,'each real seal has a unique render identity even for identical fields in one second');}
  if($mode==='mix'){$v=get_transient($key);$v['proof_sha256']=str_repeat('0',64);set_transient($key,$v,20);}
@@ -49,7 +57,7 @@ gml_db_assert($stages[1]['first_difference']===null && $stages[2]['first_differe
 gml_db_assert($d['signed'][1]['path']==='/html/body/main/p[1]/text()' && $d['signed'][1]['text_window']==='Original sentence.' && $d['observed'][1]['text_window']==='Observed sentence.','first direct fragment evidence is replayable');
 $after=capture_business();gml_db_assert($after===$before,'inspection does not alter manifests, translations, AI queue, outbox, cursors or cron');
 if(getenv('GML_TEST_EVIDENCE_DIR'))file_put_contents(getenv('GML_TEST_EVIDENCE_DIR').'/same-response-mock.json',wp_json_encode($out,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES));
-foreach(['same'=>'','mix'=>'capture_different_response','cached'=>'capture_pair_unavailable','expired'=>'capture_pair_unavailable','bad-signature'=>'capture_proof_not_valid','version'=>'capture_version_changed','cookie'=>'capture_pair_unavailable','record-db-error'=>'capture_pair_unavailable']as$test=>$code){
+foreach(['source-child'=>'','same'=>'','mix'=>'capture_different_response','cached'=>'capture_pair_unavailable','expired'=>'capture_pair_unavailable','bad-signature'=>'capture_proof_not_valid','version'=>'capture_version_changed','cookie'=>'capture_pair_unavailable','record-db-error'=>'capture_pair_unavailable']as$test=>$code){
  $mode=$test;$result=GML_Cache_Proof_Capture::run($r,'en');
  gml_db_assert($code===''?!is_wp_error($result)&&$result['verification_error']==='':is_wp_error($result)&&$result->get_error_code()===$code,'capture path '.$test.' keeps normal proof and response correlation checks');
  gml_db_assert(get_option(GML_Cache_Proof_Capture::LOCK,false)===false,'capture lease released on '.$test);
