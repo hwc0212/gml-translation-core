@@ -66,6 +66,13 @@ class GML_Page_Cache {
         return $epoch;
     }
 
+    /** Existing epoch metadata: render UUID | edit UUID | time; legacy UUID[|time] remains readable. */
+    public static function edit_epoch_sql( $column ) {
+        if ( ! is_string( $column ) || ! preg_match( '/^(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?option_value$/D', $column ) ) throw new InvalidArgumentException( 'Invalid epoch column.' );
+        $separators = "(LENGTH($column)-LENGTH(REPLACE($column,'|','')))";
+        return "CASE WHEN $column IS NULL OR $column='' THEN '' WHEN $separators<=1 THEN SUBSTRING_INDEX($column,'|',1) WHEN $separators=2 THEN SUBSTRING_INDEX(SUBSTRING_INDEX($column,'|',2),'|',-1) ELSE NULL END";
+    }
+
     public static function token_matches( $name, $token ) {
         global $wpdb;
         $current = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name ) );
@@ -109,11 +116,11 @@ class GML_Page_Cache {
     }
 
     /** Transactional durable outbox; no external IO or Redis authority. */
-    public static function invalidate_resources( array $ids ) {
+    public static function invalidate_resources( array $ids, $readiness_only = false ) {
         $ids = array_values( array_unique( array_filter( array_map( 'absint', $ids ) ) ) );
         if ( ! $ids ) return true;
         foreach ( array_chunk( $ids, 500 ) as $chunk ) {
-            if ( ! self::record_cluster_select( 'm.id IN (' . implode( ',', $chunk ) . ')' ) ) return false;
+            if ( ! self::record_cluster_select( 'm.id IN (' . implode( ',', $chunk ) . ')', $readiness_only ) ) return false;
         }
         return self::force_invalidate();
     }
@@ -135,16 +142,21 @@ class GML_Page_Cache {
         return self::record_cluster_select( '1=1' ) && self::force_invalidate();
     }
 
-    private static function record_cluster_select( $where ) {
+    private static function record_cluster_select( $where, $readiness_only = false ) {
         global $wpdb;
         $table = GML_Resource_Manifest_Store::manifest_table();
         $token = wp_generate_uuid4();
+        // Preserve the *locked current row's* edit UUID only for readiness.
+        // Reading it in a SELECT snapshot could lose a concurrent source edit.
+        $edit_epoch = self::edit_epoch_sql( 'option_value' );
         $saved = false !== $wpdb->query( $wpdb->prepare(
             "INSERT INTO {$wpdb->options} (option_name,option_value,autoload)
-             SELECT CONCAT(p.prefix,m.id),IF(p.prefix=%s,%s,CONCAT(%s,'|',%d)),'no' FROM $table m
+             SELECT CONCAT(p.prefix,m.id),IF(p.prefix=%s,%s,CONCAT(%s,'|',%s,'|',%d)),'no' FROM $table m
              CROSS JOIN (SELECT %s AS prefix UNION ALL SELECT %s) p WHERE $where
-             ON DUPLICATE KEY UPDATE option_value=VALUES(option_value),autoload='no'",
-            self::CLUSTER_PREFIX, $token, $token, time(), self::CLUSTER_PREFIX, self::EPOCH_PREFIX
+             ON DUPLICATE KEY UPDATE option_value=IF(%d=1 AND LEFT(option_name,%d)=%s,
+                 CONCAT(SUBSTRING_INDEX(VALUES(option_value),'|',1),'|',($edit_epoch),'|',SUBSTRING_INDEX(VALUES(option_value),'|',-1)),VALUES(option_value)),autoload='no'",
+            self::CLUSTER_PREFIX, $token, $token, $token, time(), self::CLUSTER_PREFIX, self::EPOCH_PREFIX,
+            $readiness_only ? 1 : 0, strlen( self::EPOCH_PREFIX ), self::EPOCH_PREFIX
         ) );
         if ( $saved ) self::after_commit();
         return $saved;

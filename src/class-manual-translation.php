@@ -185,15 +185,16 @@ final class GML_Manual_Translation {
         if ( ! $row || ! is_string( $row['source_text'] ) || $row['source_text'] === '' || $wpdb->last_error !== '' ) return [];
         $identity = GML_Resource_Identity::resolve( $key );
         if ( ! $identity || ! hash_equals( $identity->get_source_revision(), $row['source_revision'] ) ) return [];
-        // Review generations cover reviewed resources; the existing persistent
-        // render epoch also fences create/delete cycles on unreviewed resources.
-        $refs = $wpdb->get_results( $wpdb->prepare( "SELECT DISTINCT m.id,m.resource_key,m.manifest_generation,m.manifest_fingerprint,m.global_generation,m.discovery_state,m.source_revision,COALESCE(v.generation,1) AS translation_generation,COALESCE(e.option_value,'') AS render_epoch
+        // The edit fence retains source/translation invalidations (including
+        // unreviewed create/delete cycles), but not derived readiness refreshes.
+        $edit_epoch = GML_Page_Cache::edit_epoch_sql( 'e.option_value' );
+        $refs = $wpdb->get_results( $wpdb->prepare( "SELECT DISTINCT m.id,m.resource_key,m.manifest_generation,m.manifest_fingerprint,m.global_generation,m.discovery_state,m.source_revision,COALESCE(v.generation,1) AS translation_generation,$edit_epoch AS edit_epoch
             FROM $m m INNER JOIN $s s ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
             LEFT JOIN {$wpdb->prefix}gml_resource_translation_versions v ON v.resource_id=m.id AND v.target_lang=%s
             LEFT JOIN {$wpdb->options} e ON e.option_name=CONCAT(%s,m.id)
             WHERE s.source_hash=%s ORDER BY m.id" . ( $locking ? ' FOR UPDATE' : '' ), $lang, GML_Page_Cache::EPOCH_PREFIX, $hash ), ARRAY_A );
         if ( ! $refs || $wpdb->last_error !== '' ) return [];
-        foreach ( $refs as $ref ) if ( $ref['discovery_state'] !== 'complete' || (int) $ref['global_generation'] !== GML_Resource_Manifest_Manager::global_generation() ) return [];
+        foreach ( $refs as $ref ) if ( $ref['discovery_state'] !== 'complete' || (int) $ref['global_generation'] !== GML_Resource_Manifest_Manager::global_generation() || $ref['edit_epoch'] === null || ( $ref['edit_epoch'] !== '' && ! wp_is_uuid( $ref['edit_epoch'] ) ) ) return [];
         $tm = $wpdb->get_row( $wpdb->prepare( "SELECT * FROM {$wpdb->prefix}gml_index WHERE source_hash=%s AND source_lang=%s AND target_lang=%s" . ( $locking ? ' FOR UPDATE' : '' ), $hash, $source, $lang ), ARRAY_A );
         if ( $wpdb->last_error !== '' ) return [];
         return [ 'queue' => [ 'source_hash' => $hash, 'source_text' => $row['source_text'], 'source_lang' => $source, 'target_lang' => $lang, 'context_type' => $row['context_type'] ],

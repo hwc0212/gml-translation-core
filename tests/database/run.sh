@@ -222,6 +222,10 @@ if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
         run_scenario php "$ROOT/cross-resource-cache-redirect.php" "$redirect_case"
         expected_scenarios=$((expected_scenarios + 1))
     done
+    for edit_case in stable derived other-language other-text winner aba source shared source-cache-only legacy ack malformed read-error write-error between-checks invalidation-race; do
+        run_scenario php "$ROOT/manual-inventory-edit-fence.php" "$edit_case"
+        expected_scenarios=$((expected_scenarios + 1))
+    done
     for taxonomy_case in flow hierarchy deferred routes status lookup-fault read-fault write-fault dirty-fault after-fault recovery race-edit race-routes race-writers race-fault private fanout retry-dependency retry-dependency-sql retry-source-read-sql retry-lookup-race route-after-read-fault route-before-read-fault source-write-fault readiness-write-fault; do
         rm -f "$GML_MANUAL_TEST_BARRIERS"/*
         run_scenario php "$ROOT/taxonomy-sync.php" "$taxonomy_case"
