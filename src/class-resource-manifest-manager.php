@@ -10,6 +10,8 @@ final class GML_Resource_Manifest_Manager {
     const RECOVERY_CURSOR = 'gml_inventory_recovery_cursor';
     const RECOVERY_PAGE = 64;
     private static $registered = false;
+    private static $css_manager = null;
+    private static $customizer_generation = null;
     private static $global_bumped = false;
     private static $taxonomy_route_edits = [];
 
@@ -31,7 +33,9 @@ final class GML_Resource_Manifest_Manager {
         add_action( 'edited_term', [ __CLASS__, 'term_changed' ], 40, 3 );
         add_action( 'pre_delete_term', [ __CLASS__, 'term_deleted' ], 40, 2 );
         add_action( 'wp_update_nav_menu', [ __CLASS__, 'global_changed' ] );
-        add_action( 'customize_save_after', [ __CLASS__, 'global_changed' ] );
+        add_action( 'customize_save', [ __CLASS__, 'customizer_started' ], 1 );
+        add_action( 'customize_save_custom_css', [ __CLASS__, 'custom_css_saving' ] );
+        add_action( 'customize_save_after', [ __CLASS__, 'customizer_saved' ] );
         add_action( 'switch_theme', [ __CLASS__, 'global_changed' ] );
         add_action( 'updated_option', [ __CLASS__, 'option_changed' ], 40, 3 );
         foreach (['added_post_meta','updated_post_meta','deleted_post_meta','added_term_meta','updated_term_meta','deleted_term_meta'] as $hook) {
@@ -288,7 +292,60 @@ final class GML_Resource_Manifest_Manager {
         self::stale_post_keys( $post );
     }
 
-    public static function global_changed() { self::bump_global_generation( 'global_content' ); }
+    /** Only the native Additional CSS setting in a CSS-only published changeset qualifies. */
+    private static function customizer_ids( $manager ) {
+        if ( ! $manager instanceof WP_Customize_Manager ) return [];
+        $data = $manager->changeset_data();
+        if ( ! is_array( $data ) ) return [];
+        $active = $manager->unsanitized_post_values( [ 'exclude_post_data' => true, 'exclude_changeset' => false ] );
+        return array_values( array_unique( array_merge( array_keys( $data ), array_keys( $active ) ) ) );
+    }
+
+    public static function customizer_started() {
+        self::$css_manager = null;
+        self::$customizer_generation = self::global_generation();
+    }
+
+    public static function custom_css_saving( $setting ) {
+        self::$css_manager = null;
+        if ( ! is_object( $setting ) || get_class( $setting ) !== 'WP_Customize_Custom_CSS_Setting' || $setting->type !== 'custom_css' ) return;
+        $id = 'custom_css[' . get_option( 'stylesheet' ) . ']';
+        if ( $setting->id === $id && self::customizer_ids( $setting->manager ) === [ $id ] ) self::$css_manager = $setting->manager;
+    }
+
+    public static function customizer_saved( $manager = null ) {
+        $ids = self::customizer_ids( $manager );
+        $css = $manager && self::$css_manager === $manager && $ids === [ 'custom_css[' . get_option( 'stylesheet' ) . ']' ];
+        self::$css_manager = null;
+        $before = self::$customizer_generation ?? self::global_generation();
+        self::$customizer_generation = null;
+        if ( $css && ! self::$global_bumped ) {
+            // The rendered stylesheet still changes. Retain normal cache epochs,
+            // external outbox and the separate page-cache hook, never reset readiness.
+            $ok = GML_Page_Cache::invalidate_all_clusters();
+            self::change_note( $before, $ok ? 'custom_css_only' : 'custom_css_cache_error', $ids );
+            return;
+        }
+        self::bump_global_generation( 'global_content' );
+        self::change_note( $before, $css ? 'other_global_content' : 'customizer_content_or_unknown', $ids );
+    }
+
+    private static function change_note( $before, $reason, $ids = [] ) {
+        $names = [];
+        foreach ( array_slice( $ids, 0, 16 ) as $id ) {
+            $names[] = preg_match( '/^(?:custom_css\[[a-z0-9_.-]+\]|[a-z0-9_-]+(?:\[[0-9]+\])?)$/iD', $id ) && strlen( $id ) <= 80 ? $id : 'other';
+        }
+        update_option( 'gml_manifest_last_global_event', [
+            'time' => time(), 'hook' => current_filter(), 'reason' => $reason, 'settings' => $names,
+            'truncated' => count( $ids ) > 16, 'before' => $before, 'after' => self::global_generation(),
+        ], false );
+    }
+
+    public static function global_changed() {
+        $before = self::global_generation();
+        self::bump_global_generation( 'global_content' );
+        self::change_note( $before, current_filter() === 'switch_theme' ? 'theme_switch' : 'global_content' );
+    }
 
     /** SEO metadata can change publication membership without a save_post event. */
     public static function seo_meta_changed($meta_id, $object_id, $key, $value = null) {
@@ -324,6 +381,12 @@ final class GML_Resource_Manifest_Manager {
         if (in_array($option, ['blog_public','gml_languages','gml_source_lang','gml_multilingual_enabled'], true)) {
             GML_Page_Cache::invalidate_all_clusters();
             return;
+        }
+        // First native CSS save can set the theme's CSS post pointer.
+        if ( self::$css_manager && $option === 'theme_mods_' . get_option( 'stylesheet' ) && is_array( $value ) && is_array( $old_value ) ) {
+            $old = $old_value; $new = $value;
+            unset( $old['custom_css_post_id'], $new['custom_css_post_id'] );
+            if ( $old === $new ) return;
         }
         $fixed = [ 'blogname', 'blogdescription', 'page_on_front', 'page_for_posts', 'show_on_front', 'permalink_structure', 'sidebars_widgets', 'theme_mods_' . get_option( 'stylesheet' ) ];
         $woo = [

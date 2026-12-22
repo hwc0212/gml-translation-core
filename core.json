@@ -1,6 +1,6 @@
 {
   "name": "gml-translation-core",
-  "version": "0.9.42",
+  "version": "0.9.43",
   "php": ">=7.4",
   "license": "GPL-2.0-or-later"
 }
