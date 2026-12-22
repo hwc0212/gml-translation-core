@@ -94,9 +94,10 @@ final class GML_Manual_Resource_Publish {
     private static function node_hashes( array $nodes ) { return array_values( array_unique( array_column( $nodes, 'hash' ) ) ); }
     private static function invalid_post( $r, $type ) { $t = get_post_type_object( $type ); return ! $r || ! $t || ! $t->public || ! in_array( $type, [ 'post', 'page' ], true ) || $r['post_type'] !== $type || in_array( $r['post_status'], [ 'trash', 'inherit', 'auto-draft' ], true ); }
 
-    private static function storage_ready() {
+    private static function storage_ready( array $extra = [] ) {
         global $wpdb;
         $tables = [ $wpdb->posts, $wpdb->postmeta, $wpdb->terms, $wpdb->term_taxonomy, $wpdb->termmeta, $wpdb->options ];
+        $tables = array_merge( $tables, $extra );
         $rows = $wpdb->get_results( $wpdb->prepare( 'SELECT TABLE_NAME,ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=%s AND TABLE_NAME IN (' . implode( ',', array_fill( 0, count( $tables ), '%s' ) ) . ')', array_merge( [ DB_NAME ], $tables ) ), OBJECT_K );
         if ( $wpdb->last_error !== '' ) return false;
         foreach ( $tables as $table ) if ( strtoupper( (string) ( $rows[$table]->ENGINE ?? '' ) ) !== 'INNODB' ) return false;
@@ -136,7 +137,7 @@ final class GML_Manual_Resource_Publish {
         return self::snapshot( $state, false, true );
     }
     public static function review( array $s ) { return self::snapshot( $s ); }
-    private static function snapshot( array $s, $locking = false, $initial = false ) {
+    private static function snapshot( array $s, $locking = false, $initial = false, $inspection_page = 0 ) {
         global $wpdb;
         $config = self::config( $locking ); if ( is_wp_error( $config ) ) return $config;
         if ( ! $initial && ( $s['source_lang'] !== $config['source'] || $s['languages'] !== $config['languages'] ) ) return self::error( 'configuration', 'Language configuration changed. Protection remains active; restore the reviewed configuration.' );
@@ -187,12 +188,146 @@ final class GML_Manual_Resource_Publish {
         $valid = []; foreach ( $tm as $r ) if ( in_array( $r['status'], [ 'auto', 'manual' ], true ) && trim( $r['translated_text'] ) !== '' ) $valid[$r['source_hash'] . '|' . $r['source_lang'] . '|' . $r['target_lang']] = true;
         $needed = [];
         foreach ( $live as $h ) foreach ( $s['languages'] as $l ) if ( ! isset( $valid[$h . '|' . $s['source_lang'] . '|' . $l] ) ) $needed[$h . '|' . $s['source_lang'] . '|' . $l] = [ 'source_hash' => $h, 'source_lang' => $s['source_lang'], 'target_lang' => $l, 'origin' => 'live' ];
+        if ( $inspection_page ) $live_keys = $needed; // Preserve dual origins before queued tuples replace their live entry.
         foreach ( $queue as $r ) { $k = $r['source_hash'] . '|' . $r['source_lang'] . '|' . $r['target_lang']; if ( ! isset( $valid[$k] ) ) $needed[$k] = [ 'source_hash' => $r['source_hash'], 'source_lang' => $r['source_lang'], 'target_lang' => $r['target_lang'], 'origin' => 'queued' ]; }
         ksort( $needed );
         $v = [ 'state' => $s, 'resources' => $resources, 'configuration' => $config['rows'], 'sources' => array_values( $seeds ), 'tm' => $tm, 'queue' => $queue, 'remaining' => array_values( $needed ), 'unregistered_sources' => array_values( array_diff( array_keys( $seeds ), $s['hashes'] ) ) ];
+        if ( $inspection_page ) return self::remaining_page( $v, $live_keys, $inspection_page );
         $v['token'] = self::token( $v ); return $v;
     }
     private static function token( array $v ) { unset( $v['token'], $v['remaining'] ); return hash( 'sha256', wp_json_encode( $v ) ); }
+
+    /**
+     * Read a page of resource gaps under one non-locking database snapshot.
+     * Never run inside a caller's transaction or return the guard, CAS or saved translations.
+     */
+    public static function inspect_remaining( $page = 1 ) {
+        global $wpdb;
+        if ( ! current_user_can( 'manage_options' ) ) return self::error( 'forbidden', 'Permission denied.' );
+        if ( ! is_int( $page ) || $page < 1 || $page > 1200 ) return self::error( 'page', 'Invalid page.' );
+        $error = self::error( 'read', 'Cannot confirm a consistent read. No diagnostic result is available.' );
+        $previous = $wpdb->suppress_errors();
+        try {
+            $connection = $wpdb->get_var( 'SELECT CONNECTION_ID() WHERE @@in_transaction=0 AND @@autocommit=1' );
+            $tables = [ $wpdb->prefix . 'gml_index', $wpdb->prefix . 'gml_queue', GML_Resource_Manifest_Store::manifest_table(), GML_Resource_Manifest_Store::relation_table() ];
+            if ( ! $connection || ! self::storage_ready( $tables )
+                || false === $wpdb->query( 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' )
+                || false === $wpdb->query( 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY' ) ) return $error;
+            try {
+                $state = GML_Manual_Publish::state();
+                if ( is_wp_error( $state ) ) return $error;
+                if ( ( $state['version'] ?? 0 ) !== 2 ) return self::error( 'missing', 'No active resource protection.' );
+                $data = self::snapshot( $state, false, false, $page );
+                if ( $wpdb->get_var( 'SELECT CONNECTION_ID() WHERE @@in_transaction=1' ) !== $connection ) return $error;
+            } finally {
+                $ended = $wpdb->query( 'ROLLBACK' );
+            }
+            return $ended === false ? $error : $data;
+        } finally {
+            $wpdb->suppress_errors( $previous );
+        }
+    }
+
+    private static function gap_key( array $r ) {
+        return $r['source_hash'] . '|' . $r['source_lang'] . '|' . $r['target_lang'];
+    }
+
+    // A hash match verifies identity, not suitability for display. Do not emit
+    // form data, URLs, credentials, explicit identifiers or unbounded text.
+    private static function source_preview( $hash, $text, $from ) {
+        if ( ! is_string( $text ) || trim( $text ) === '' || md5( $text ) !== $hash ) return null;
+        $hidden = [ 'state' => 'withheld', 'from' => $from, 'text' => '' ];
+        if ( strlen( $text ) > 8192 || wp_check_invalid_utf8( $text ) !== $text ) return $hidden;
+        $plain = rawurldecode( html_entity_decode( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+        if ( preg_match( '~[<>{}@=]|://|www\.|\b(?:bearer|api[ _-]?key|nonce|token|cookie|authorization|password|secret|customer|billing|shipping|order|session|address|phone|email)\b|(?:\d[ .()+-]*){7}|[a-z0-9_/-]{28,}|[\x00-\x08\x0b-\x1f]~iu', $plain ) !== 0
+            || GML_AI_HTTP_Transport::redact( $plain, 16384, true ) !== $plain ) return $hidden;
+        if ( ! preg_match( '/^.{0,240}/us', $text, $match ) ) return $hidden;
+        $preview = $match[0];
+        return [ 'state' => $preview === $text ? 'complete' : 'truncated', 'from' => $from, 'text' => $preview ];
+    }
+
+    /** Project only tuples already selected by snapshot(). The extra reads never add or remove a gap. */
+    private static function remaining_page( array $v, array $live_keys, $page ) {
+        global $wpdb;
+        $error = self::error( 'read', 'Remaining evidence could not be read consistently.' );
+        $total = count( $v['remaining'] );
+        $pages = max( 1, (int) ceil( $total / 20 ) );
+        if ( $page > $pages ) return self::error( 'page', 'Page unavailable. Reopen the current list.' );
+        $items = $hashes = $clauses = $params = $sources = $blocking = [];
+        foreach ( array_slice( $v['remaining'], ( $page - 1 ) * 20, 20 ) as $r ) {
+            $k = self::gap_key( $r );
+            $h = $r['source_hash'];
+            foreach ( [ $r['source_lang'], $r['target_lang'] ] as $code ) if ( ! preg_match( '/^[a-zA-Z0-9_-]{1,10}$/D', $code ) ) return $error;
+            $items[$k] = [
+                'origins' => isset( $live_keys[$k] ) && $r['origin'] === 'queued' ? [ 'live', 'queued' ] : [ $r['origin'] ],
+                'target_current' => in_array( $r['target_lang'], $v['state']['languages'], true ),
+                'source_current' => $r['source_lang'] === $v['state']['source_lang'],
+                'tm' => [], 'queue' => [],
+            ];
+            $hashes[$h] = true;
+            $clauses[] = '(source_hash=%s AND source_lang=%s AND target_lang=%s)';
+            array_push( $params, $h, $r['source_lang'], $r['target_lang'] );
+        }
+        foreach ( $v['sources'] as $r ) {
+            $h = $r['hash'];
+            if ( isset( $hashes[$h] ) ) $sources[$h] = self::source_preview( $h, $r['text'], 'protected source' );
+        }
+        foreach ( $v['tm'] as $r ) {
+            $k = self::gap_key( $r ); $h = $r['source_hash'];
+            if ( ! isset( $items[$k] ) ) continue;
+            $items[$k]['tm'][] = [ 'id' => (int) $r['id'], 'status' => $r['status'], 'nonempty' => trim( $r['translated_text'] ) !== '' ];
+            $sources[$h] = $sources[$h] ?? self::source_preview( $h, $r['source_text'], 'TM' );
+        }
+        foreach ( $v['queue'] as $r ) {
+            if ( isset( $items[self::gap_key( $r )] ) ) $blocking[$r['id']] = $r;
+        }
+        if ( $clauses ) {
+            // Include completed history as context only. Match every blocking ID from the guard.
+            $rows = $wpdb->get_results( $wpdb->prepare(
+                "SELECT id,source_hash,source_lang,target_lang,status,attempts,priority,context_type,source_text
+                 FROM {$wpdb->prefix}gml_queue WHERE " . implode( ' OR ', $clauses ) . ' ORDER BY id LIMIT 401', $params
+            ), ARRAY_A );
+            if ( $wpdb->last_error !== '' ) return $error;
+            if ( count( $rows ) > 400 ) return self::error( 'limit', 'More than 400 queue rows on this page. No partial result is shown.' );
+            foreach ( $rows as $r ) {
+                $k = self::gap_key( $r ); $h = $r['source_hash'];
+                if ( ! isset( $items[$k] ) ) continue;
+                $b = $blocking[$r['id']] ?? null;
+                if ( $b && array_intersect_key( $r, $b ) !== $b ) return $error;
+                if ( ! $b && in_array( $r['status'], [ 'pending', 'processing', 'failed' ], true ) ) return $error;
+                unset( $blocking[$r['id']] );
+                $items[$k]['queue'][] = [
+                    'id' => (int) $r['id'], 'status' => $r['status'], 'context' => $r['context_type'],
+                    'priority' => $r['priority'], 'attempts' => $r['attempts'], 'blocking' => (bool) $b,
+                ];
+                $sources[$h] = $sources[$h] ?? self::source_preview( $h, $r['source_text'], 'queue' );
+            }
+            if ( $blocking ) return $error;
+        }
+        $rel = GML_Resource_Manifest_Store::relation_table();
+        $m = GML_Resource_Manifest_Store::manifest_table();
+        $text = GML_Resource_Manifest_Store::source_metadata_ready() ? 'IF(OCTET_LENGTH(s.source_text)<=8192,s.source_text,NULL)' : 'NULL';
+        $shared = [];
+        foreach ( $hashes as $h => $_ ) {
+            $refs = $wpdb->get_results( $wpdb->prepare(
+                "SELECT m.id,m.resource_key,m.discovery_state,m.manifest_generation,s.context_type,$text AS source_text
+                 FROM $rel s FORCE INDEX (source_hash) STRAIGHT_JOIN $m m ON m.id=s.resource_id AND m.manifest_generation=s.manifest_generation
+                 WHERE s.source_hash=%s AND m.discovery_state NOT IN ('excluded','permanent_redirect') ORDER BY s.id LIMIT 21", $h
+            ), ARRAY_A );
+            if ( $wpdb->last_error !== '' ) return $error;
+            $shared[$h] = [ 'truncated' => count( $refs ) > 20, 'refs' => [] ];
+            foreach ( array_slice( $refs, 0, 20 ) as $ref ) {
+                $sources[$h] = $sources[$h] ?? self::source_preview( $h, $ref['source_text'], 'manifest' );
+                unset( $ref['source_text'] );
+                $shared[$h]['refs'][] = $ref;
+            }
+            $shared[$h]['source'] = $sources[$h] ?? [ 'state' => 'unavailable', 'from' => '', 'text' => '' ];
+        }
+        return [
+            'page' => $page, 'pages' => $pages, 'total' => $total, 'counts' => array_count_values( array_column( $v['remaining'], 'target_lang' ) ),
+            'languages' => $v['state']['languages'], 'source_lang' => $v['state']['source_lang'], 'items' => $items, 'shared' => $shared,
+        ];
+    }
 
     public static function prepare( array $keys, array $plans, $expected ) {
         $preview = self::preview( $keys, $plans ); if ( is_wp_error( $preview ) ) return $preview;
