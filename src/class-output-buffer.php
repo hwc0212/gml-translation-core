@@ -127,6 +127,7 @@ class GML_Translation_Output_Buffer {
                 $page_cache_key = GML_Page_Cache::key( $this->target_lang );
                 $cached_html    = get_transient( $page_cache_key );
                 if ( $cached_html !== false ) {
+                    do_action( 'gml_resource_page_cache_hit' );
                     return $cached_html;
                 }
             }

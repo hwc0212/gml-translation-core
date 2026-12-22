@@ -64,6 +64,7 @@ final class GML_Cache_Proof {
             ] ) ) ];
     }
     public static function seal( $html, $before ) {
+        do_action( 'gml_cache_proof_seal_started' );
         self::$sealed = false;
         if ( ! is_array( $before ) || (int) http_response_code() !== 200 || ! is_string( $html ) ) return $html;
         $resource = GML_Resource_Identity::current_public();
