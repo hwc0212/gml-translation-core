@@ -19,4 +19,55 @@ check_proof(GML_Cache_Proof::fields(str_replace('</head>','<link rel="canonical"
 $s=signed_proof(html_proof('<p>Same</p>'),$expected);check_proof(GML_Cache_Proof::verify(signed_proof(html_proof('<p>Same</p>'),$expected,1),$expected)==='old_render_version','v1 proof cannot be mistaken for normalized v2');$next=$expected;$next['epoch']='synthetic-two';check_proof(GML_Cache_Proof::verify($s,$next)==='old_render_version','resource version still fenced');
 $d=[];check_proof(GML_Cache_Proof::verify(html_proof('<p>No proof</p>'),$expected,'',$d)==='missing_render_proof'&&$d['proof_count']===0&&$d['proof_state']==='absent','zero proof is diagnosed');$d=[];check_proof(GML_Cache_Proof::verify(str_replace('</body>','<meta name="gml-cache-proof" content="duplicate"></body>',$s),$expected,'',$d)==='missing_render_proof'&&$d['proof_count']===2&&$d['proof_state']==='multiple','multiple proofs are diagnosed');
 $d=GML_Cache_Proof::safe_diagnostic(['path'=>'/page/?secret=x','redirect_path'=>'/target/','url_kind'=>'historical','redirect_kind'=>'local','http_status'=>301,'raw_html'=>'private','proof_count'=>100]);check_proof(!isset($d['path'],$d['raw_html'],$d['proof_count'])&&$d['redirect_path']==='/target/'&&$d['http_status']===301,'diagnostics stay bounded and omit query/body');
+
+// Mail tag identity and surrounding text survive a supported edge rewrite.
+// Fixed fixture values represent test@example.test under two unrelated masks.
+$mail = '<a href="mailto:test@example.test">test@example.test</a>';
+$wire_link = '255140565165405d44485549400b51405651';
+$wire_label = '86f2e3f5f2c6e3fee7ebf6eae3a8f2e3f5f2';
+$other_link = '127473797752776a737f627e773c66776166';
+$other_label = '1076717b75507568717d607c753e64756364';
+$span = '<span class="__cf_email__" data-cfemail="' . $wire_label . '">[email&#160;protected]</span>';
+$edge_href = '/cdn-cgi/l/email-protection#' . $wire_link;
+$protected = '<a href="' . $edge_href . '">' . $span . '</a>';
+$sealed = signed_proof( html_proof( '<p>Contact ' . $mail . ' today</p>' ), $expected );
+foreach ( [
+    $mail,
+    $protected,
+    str_replace( '&#160;', ' ', $protected ),
+    str_replace( $wire_label, strtoupper( $wire_link ), $protected ),
+    str_replace( $edge_href, 'mailto:test@example.test', $protected ),
+    str_replace( $span, 'test@example.test', $protected ),
+    str_replace( '>test@example.test<', '><span>test@example.test</span><', $mail ),
+] as $i => $link ) {
+    check_proof( GML_Cache_Proof::verify( str_replace( $mail, $link, $sealed ), $expected ) === '', 'equivalent mail representation ' . $i );
+}
+foreach ( [
+    '', '[email protected]', '<a href="mailto:test@example.test">[email&#160;protected]</a>',
+    str_replace( $wire_label, '', $protected ),
+    str_replace( $wire_label, 'xx', $protected ),
+    str_replace( $wire_label, $wire_label . 'a', $protected ),
+    str_replace( $wire_link, $other_link, $protected ),
+    str_replace( $wire_label, $other_label, $protected ),
+    str_replace( [ $wire_link, $wire_label ], [ $other_link, $other_label ], $protected ),
+    str_replace( $edge_href, 'https://example.invalid' . $edge_href, $protected ),
+    str_replace( 'protected]', 'protected] altered', $protected ),
+    str_replace( '__cf_email__', 'incorrect', $protected ),
+    str_replace( '<span ', '<span hidden ', $protected ),
+    str_replace( '</span>', '</span>!', $protected ),
+    str_replace( 'test@', 'other@', $mail ),
+    str_replace( 'mailto:test@', 'mailto:other@', $mail ),
+    str_replace( '>test@', '>other@', $mail ),
+    str_replace( '</a>', '</a>!', $protected ),
+] as $i => $link ) {
+    check_proof( GML_Cache_Proof::verify( str_replace( $mail, $link, $sealed ), $expected ) === 'render_fields_changed', 'mail evidence absent or changed ' . $i );
+}
+$readback = str_replace( $mail, $protected, $sealed );
+GML_Cache_Proof::fields( $readback, true, $why, true, $wire_trace );
+check_proof( strpos( json_encode( $wire_trace ), 'test@example.test' ) === false, 'no private address in edge trace' );
+foreach ( [ 'Contact ' => 'Contact', 'today' => 'tomorrow', 'Document title' => 'New title', 'index,follow' => 'noindex,follow' ] as $from => $to ) {
+    check_proof( GML_Cache_Proof::verify( str_replace( $from, $to, $readback ), $expected ) === 'render_fields_changed', 'adjacent text or SEO remains bound: ' . $from );
+}
+check_proof( GML_Cache_Proof::verify( $readback, $next ) === 'old_render_version', 'protected mail does not bypass snapshot comparison' );
+check_proof( GML_Cache_Proof::verify( $readback, $expected, 'noindex' ) === 'robots_policy_mismatch', 'header policy remains authoritative' );
 echo "OK normalized signed cache fields ($total checks)\n";

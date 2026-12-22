@@ -146,6 +146,59 @@ final class GML_Cache_Proof {
             'robots' => $robots, 'canonical' => $canonical[0] ?? '',
             'body_digest' => $body_digest ];
     }
+    /**
+     * Fingerprint the exact bytes of a single address, not the public placeholder.
+     * The first byte in the edge HTML representation is its per-value mask.
+     * Feed the comparison directly into an origin-keyed tag. Never put recovered
+     * contact data in the DOM, body trace, proof, persistent state or logs.
+     */
+    private static function address_tag( $value, $edge ) {
+        if ( ! function_exists( 'wp_salt' ) ) return null;
+        $mac = hash_init( 'sha256', HASH_HMAC, wp_salt( 'auth' ) );
+        hash_update( $mac, "gml-cache-mail-v1\0" );
+        if ( $edge ) {
+            if ( ! preg_match( '/\A(?:[a-f0-9]{2}){4,255}\z/iD', $value ) ) return null;
+            $wire = hex2bin( $value );
+            for ( $i = 1, $n = strlen( $wire ); $i < $n; $i++ ) {
+                hash_update( $mac, $wire[$i] ^ $wire[0] );
+            }
+        } else {
+            if ( strlen( $value ) > 254 || ! filter_var( $value, FILTER_VALIDATE_EMAIL ) ) return null;
+            hash_update( $mac, $value );
+        }
+        return hash_final( $mac );
+    }
+
+    /** Only a self-labelled mailto link with corroborating address evidence qualifies. */
+    private static function mail_link_tag( DOMElement $link ) {
+        if ( $link->childNodes->length !== 1 ) return null;
+        $href = $link->getAttribute( 'href' );
+        $prefix = '/cdn-cgi/l/email-protection#';
+        if ( stripos( $href, 'mailto:' ) === 0 ) {
+            $target = self::address_tag( substr( $href, 7 ), false );
+        } elseif ( strpos( $href, $prefix ) === 0 ) {
+            $target = self::address_tag( substr( $href, strlen( $prefix ) ), true );
+        } else return null;
+        if ( $target === null ) return null;
+
+        $label = $link->firstChild;
+        if ( $label instanceof DOMElement ) {
+            if ( $label->nodeName !== 'span' || $label->childNodes->length !== 1
+                || $label->firstChild->nodeType !== XML_TEXT_NODE || $label->hasAttribute( 'style' )
+                || $label->hasAttribute( 'hidden' ) ) return null;
+        } elseif ( $label->nodeType !== XML_TEXT_NODE ) return null;
+        $owner = $label instanceof DOMElement ? $label : $link;
+        $text = $label->nodeValue;
+        if ( $owner->hasAttribute( 'data-cfemail' ) ) {
+            if ( ! preg_match( '/(?:^|\s)__cf_email__(?:\s|$)/D', $owner->getAttribute( 'class' ) )
+                || ! in_array( $text, [ "[email\u{00a0}protected]", '[email protected]' ], true ) ) return null;
+            $visible = self::address_tag( $owner->getAttribute( 'data-cfemail' ), true );
+        } else {
+            $visible = self::address_tag( $text, false );
+        }
+        return $visible !== null && hash_equals( $target, $visible ) ? $target : null;
+    }
+
     /** DOM has already decoded entities. Keep inline word boundaries and exact preformatted text. */
     private static function body_digest( DOMNode $body, &$trace = null, $collect = false ) {
         $parts = []; $flow = ''; $ok = true; $paths = []; $path = '';
@@ -180,7 +233,15 @@ final class GML_Cache_Proof {
             if ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:inline(?:-block|-flex|-grid)?|contents)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = false;
             elseif ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:block|flex|grid|list-item|table)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = true;
             if ( $block ) $flush();
-            foreach ( $node->childNodes as $child ) $walk( $child, $depth + 1, $svg, $svg_text );
+            $mail = ! $svg && $tag === 'a' ? self::mail_link_tag( $node ) : null;
+            if ( $mail !== null ) {
+                // Preserve the position and surrounding inline whitespace. The NUL
+                // delimiters cannot be supplied by an HTML text node.
+                if ( $collect && $path === '' ) $path = $node->firstChild->getNodePath();
+                $flow .= "\0mail:" . $mail . "\0";
+            } else {
+                foreach ( $node->childNodes as $child ) $walk( $child, $depth + 1, $svg, $svg_text );
+            }
             if ( $block ) $flush();
         };
         $walk( $body ); $flush();

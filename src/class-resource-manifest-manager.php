@@ -19,6 +19,7 @@ final class GML_Resource_Manifest_Manager {
         if ( self::$registered ) return;
         self::$registered = true;
         GML_Manual_Resource_Publish::register_hooks();
+        add_action( 'post_updated', [ __CLASS__, 'storage_type_changed' ], 40, 3 );
         add_action( 'save_post', [ __CLASS__, 'post_changed' ], 40, 3 );
         add_action( 'pre_post_update', [ __CLASS__, 'before_post_taxonomy_change' ], 40, 2 );
         add_action( 'transition_post_status', [ __CLASS__, 'post_taxonomy_archives_changed' ], 40, 3 );
@@ -64,12 +65,35 @@ final class GML_Resource_Manifest_Manager {
         return true;
     }
 
+    /**
+     * The two native storage types have no public route of their own. A content
+     * changeset is fenced on publication, not when WP stores its internal draft.
+     * Never exempt a public/custom registration or a configured layout/role.
+     */
+    private static function internal_style_storage( $post ) {
+        if ( ! $post instanceof WP_Post ) return false;
+        if ( $post->post_type === 'revision' ) $post = get_post( $post->post_parent );
+        if ( ! $post instanceof WP_Post || ! in_array( $post->post_type, [ 'custom_css', 'customize_changeset' ], true ) ) return false;
+        $type = get_post_type_object( $post->post_type );
+        return $type && $type->_builtin && ! $type->public && ! $type->publicly_queryable
+            && ! $type->rewrite && ! $type->query_var && ! is_post_type_viewable( $type )
+            && ! self::is_global_layout_post( $post )
+            && (int) get_option( 'page_on_front', 0 ) !== (int) $post->ID
+            && (int) get_option( 'page_for_posts', 0 ) !== (int) $post->ID;
+    }
+
+    public static function storage_type_changed( $id, $after, $before ) {
+        if ( $before->post_type !== $after->post_type && self::internal_style_storage( $after ) ) {
+            self::invalidate_permanent_redirects();
+        }
+    }
+
     public static function post_changed( $post_id, $post = null, $update = false ) {
         unset( $update );
         $post_id = (int) $post_id;
         if ( $post_id < 1 || wp_is_post_revision( $post_id ) || wp_is_post_autosave( $post_id ) ) return;
-        self::invalidate_permanent_redirects();
-        if ( ! $post instanceof WP_Post ) $post = get_post( $post_id );
+        if ( ! $post instanceof WP_Post ) $post = get_post( (int) $post_id );
+        if ( ! self::internal_style_storage( $post ) ) self::invalidate_permanent_redirects();
         if ( $post instanceof WP_Post && self::is_global_layout_post( $post ) ) {
             self::bump_global_generation( 'layout_' . $post->post_type );
             return;
@@ -282,8 +306,8 @@ final class GML_Resource_Manifest_Manager {
     }
 
     public static function post_deleted( $post_id, $post = null ) {
-        self::invalidate_permanent_redirects();
         if ( ! $post instanceof WP_Post ) $post = get_post( (int) $post_id );
+        if ( ! self::internal_style_storage( $post ) ) self::invalidate_permanent_redirects();
         if ( ! $post instanceof WP_Post ) return;
         if ( self::is_global_layout_post( $post ) ) {
             self::bump_global_generation( 'layout_deleted_' . $post->post_type );
@@ -326,6 +350,7 @@ final class GML_Resource_Manifest_Manager {
             self::change_note( $before, $ok ? 'custom_css_only' : 'custom_css_cache_error', $ids );
             return;
         }
+        self::invalidate_permanent_redirects();
         self::bump_global_generation( 'global_content' );
         self::change_note( $before, $css ? 'other_global_content' : 'customizer_content_or_unknown', $ids );
     }

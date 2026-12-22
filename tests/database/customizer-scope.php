@@ -23,6 +23,23 @@ if($scenario==='second')$style='body{color:#223344;margin:8px}';
 $data=[$setting=>['value'=>$style,'type'=>'custom_css','user_id'=>1]];
 if(in_array($scenario,['mixed','text','unknown'],true))$data[$id]=['value'=>'Controlled change '.$scenario,'type'=>'option','user_id'=>1];
 if($scenario==='text')unset($data[$setting]);
+// Regression for internal Customizer post storage vs real publication changes.
+// Only use synthetic rows in an otherwise empty regression manifest.
+$manifest = GML_Resource_Manifest_Store::manifest_table();
+if ( (int) $wpdb->get_var( "SELECT COUNT(*) FROM $manifest" ) !== 0 ) throw new RuntimeException( 'Use a fresh test manifest.' );
+for ( $i = 0; $i < 201; $i++ ) {
+    $row = [
+        'resource_key' => 'post:page:' . ( 10000 + $i ), 'resource_type' => 'post',
+        'source_revision' => 'fixture', 'manifest_generation' => 1,
+        'discovery_state' => 'permanent_redirect', 'created_at' => current_time( 'mysql' ),
+        'updated_at' => current_time( 'mysql' ),
+    ];
+    if ( $wpdb->insert( $manifest, $row ) !== 1 ) throw new RuntimeException( 'Insert failed.' );
+}
+$redirects = static function() use ( $wpdb, $manifest ) {
+    return (int) $wpdb->get_var( "SELECT COUNT(*) FROM $manifest WHERE discovery_state = 'permanent_redirect'" );
+};
+$prior_dirty = get_option( GML_Resource_Manifest_Manager::DIRTY_OPTION, [] );
 $before=GML_Resource_Manifest_Manager::global_generation();$back=GML_Resource_Backfill::state();$cache=get_option('gml_page_cache_generation');
 $events=[];add_action('customize_save_custom_css',static function($setting)use(&$events){$events[]=get_class($setting);});
 $changeset=wp_insert_post(['post_name'=>wp_generate_uuid4(),'post_type'=>'customize_changeset','post_status'=>'draft','post_content'=>wp_slash(wp_json_encode($data))],true);
@@ -35,3 +52,13 @@ gml_db_assert( GML_Resource_Manifest_Manager::global_generation() === ( $only_cs
 gml_db_assert( ( GML_Resource_Backfill::state() === $back ) === $only_css, 'backfill follows content changes only' );
 gml_db_assert( get_option( 'gml_page_cache_generation' ) !== $cache, 'page cache invalidation retained' );
 if ( $only_css ) gml_db_assert( wp_get_custom_css() === $style, 'custom stylesheet changed' );
+
+if ( $only_css ) {
+    gml_db_assert( $redirects() === 201 && get_option( GML_Resource_Manifest_Manager::DIRTY_OPTION, [] ) === $prior_dirty, 'CSS cannot stale a permanent redirect or enqueue dirty work' );
+    wp_delete_post( $changeset, true );
+    gml_db_assert( $redirects() === 201 && GML_Resource_Backfill::state() === $back, 'changeset cleanup preserves redirects' );
+    wp_insert_post( [ 'post_type' => 'post', 'post_title' => 'Changed route', 'post_status' => 'publish' ] );
+    gml_db_assert( $redirects() === 0 && GML_Resource_Backfill::state()['status'] === 'pending', 'real public save still invalidates redirects and handles overflow' );
+} else {
+    gml_db_assert( $redirects() === 0, 'content or unknown Customizer publishes still invalidate redirect evidence' );
+}
