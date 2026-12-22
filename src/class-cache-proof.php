@@ -89,6 +89,22 @@ final class GML_Cache_Proof {
         if ( self::$sealed ) do_action( 'gml_cache_proof_sealed', $html, $result, $before, $token );
         return self::$sealed ? $result : $html;
     }
+    /**
+     * libxml's HTML4 recovery can close an ancestor on an end tag in
+     * JavaScript string data. Blanking that SCRIPT token after parsing is
+     * too late. Edit only a private parse copy, never the response or proof.
+     */
+    private static function proof_input( $html ) {
+        if ( stripos( $html, '<script' ) === false || ! method_exists( 'WP_HTML_Tag_Processor', 'set_modifiable_text' ) ) return $html;
+        $tags = new WP_HTML_Tag_Processor( $html );
+        while ( $tags->next_tag( 'SCRIPT' ) ) {
+            // Do not consume adjacent visible content after a self-closing foreign element.
+            if ( $tags->has_self_closing_flag() ) return $html;
+            if ( strpos( $tags->get_modifiable_text(), '</' ) !== false && ! $tags->set_modifiable_text( '' ) ) return $html;
+        }
+        return $tags->get_updated_html();
+    }
+
     /** Normalize text, not its meaning. DOM changes/minification that change data fail closed. */
     public static function fields( $html, $allow_proof = true, &$reason = null, $canonical_required = true, &$body_trace = null ) {
         $trace = func_num_args() >= 5;
@@ -97,7 +113,7 @@ final class GML_Cache_Proof {
         if ( strlen( $html ) > 2097152 || ! class_exists( 'DOMDocument' ) ) { $reason = 'html_limit_or_dom_unavailable'; return null; }
         $previous = libxml_use_internal_errors( true );
         $dom = new DOMDocument();
-        $loaded = $dom->loadHTML( '<?xml encoding="UTF-8">' . $html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING );
+        $loaded = $dom->loadHTML( '<?xml encoding="UTF-8">' . self::proof_input( $html ), LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING );
         libxml_clear_errors(); libxml_use_internal_errors( $previous );
         if ( ! $loaded ) { $reason = 'html_parse_failed'; return null; }
         $xpath = new DOMXPath( $dom );
