@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 test "${GML_DATABASE_TESTS:-}" = 1
 
 scenario_count=0
-expected_scenarios=110
+expected_scenarios=111
 run_scenario() {
     local output
     if ! output="$("$@" 2>&1)"; then
@@ -47,6 +47,7 @@ unset GML_TEST_CORE_SRC
 run_scenario php "$ROOT/cache-confirmation.php"
 run_scenario php "$ROOT/cache-generation-race.php"
 run_scenario php "$ROOT/css-registration.php"
+run_scenario php "$ROOT/cache-response-boundary.php"
 run_scenario php "$ROOT/gemini-response.php"
 run_scenario php "$ROOT/failure-recovery.php"
 run_scenario php "$ROOT/seo-connection.php"

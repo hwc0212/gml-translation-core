@@ -46,4 +46,44 @@ gml_db_assert( ! GML_Page_Cache::register_css_change() && (int) $wpdb->get_var( 
 $wpdb->query( 'ROLLBACK' );
 gml_db_assert( ! GML_Page_Cache::css_registration_status(), 'outer rollback retains prior state' );
 gml_db_assert( $before === GML_Resource_Manifest_Manager::global_generation() && $backfill === GML_Resource_Backfill::state(), 'CSS recovery leaves inventory alone' );
+// A failed intent insert must not expose dirty tokens before the generation succeeds.
+$intent = GML_Page_Cache::CSS_INTENT;
+$expected = GML_Page_Cache::epoch( $manifest->id );
+$show = $wpdb->suppress_errors( true );
+foreach ( [ 'once', 'always' ] as $mode ) {
+    $errors = 0;
+    $double = static function( $sql ) use ( $mode, &$errors, $intent, $table ) {
+        if ( strpos( $sql, 'INSERT ' ) === 0 && strpos( $sql, $intent ) !== false
+            && ( ! $errors || $mode === 'always' ) ) {
+            $errors++;
+            return 'SELECT * FROM missing_css_intent_table';
+        }
+        if ( strpos( $sql, "UPDATE $table SET option_value=GREATEST" ) === 0 ) return 'SELECT * FROM missing_css_generation_table';
+        return $sql;
+    };
+    add_filter( 'query', $double );
+    $result = GML_Page_Cache::register_css_change();
+    remove_filter( 'query', $double );
+    $pending = GML_Page_Cache::css_registration_status();
+    gml_db_assert( ! $result && $errors === ( $mode === 'once' ? 1 : 2 ), "intent + generation fault $mode" );
+    gml_db_assert( GML_Page_Cache::epoch( $manifest->id ) === $expected, 'fallback cannot publish a partial token' );
+    if ( $mode === 'once' ) {
+        gml_db_assert( $pending['attempts'] === 1 && $pending['next_due'] > time(), 'transient marker failure retains a deferred job' );
+        gml_db_assert( GML_Page_Cache::register_css_change(), 'newer save consumed the deferred job' );
+        $expected = GML_Page_Cache::epoch( $manifest->id );
+    } else {
+        gml_db_assert( ! $pending, 'no false durability claim if both marker writes fail' );
+    }
+}
+$wpdb->suppress_errors( $show );
+$wpdb->query( $wpdb->prepare( "INSERT INTO $table (option_name,option_value,autoload) VALUES (%s,'','no')", $intent ) );
+gml_db_assert( ( GML_Page_Cache::css_registration_status()['state'] ?? '' ) === 'unavailable', 'corrupt empty marker is not idle' );
+gml_db_assert( GML_Page_Cache::register_css_change(), 'new CSS replaces a damaged marker' );
+$cursor = GML_Resource_Cache_Worker::CURSOR_PREFIX . $manifest->id;
+update_option( $cursor, [ 'token' => $expected, 'state' => 'failed', 'offset' => 7, 'providers' => [ 'previous' => [] ] ] );
+$sample = array_column( GML_Resource_Cache_Worker::diagnostics()['pending_sample'], null, 'resource_id' );
+$row = $sample[ $manifest->id ];
+gml_db_assert( $row['state'] === 'pending' && $row['offset'] === 0 && ! $row['providers'], 'new token never inherits old diagnostic progress' );
+gml_db_assert( GML_Resource_Cache_Worker::cursor( $manifest->id )['offset'] === 7, 'diagnostic does not mutate old work' );
+delete_option( $cursor );
 echo "CSS_REGISTRATION_OK\n";

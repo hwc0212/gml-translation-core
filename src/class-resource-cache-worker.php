@@ -75,6 +75,9 @@ final class GML_Resource_Cache_Worker {
         $rows = [];
         foreach ( GML_Page_Cache::pending_clusters( 20 ) as $cluster ) {
             $cursor = self::cursor( self::cursor_id( $cluster ) );
+            // Bulk invalidation replaces the token before the next worker run.
+            // The previous token's failures and offset describe a different job.
+            if ( ( $cursor['token'] ?? null ) !== $cluster['token'] ) $cursor = [];
             $rows[] = [
                 'resource_id' => $cluster['resource_id'], 'resource_key' => $cluster['resource_key'],
                 'token' => $cluster['token'], 'urls' => count( $cluster['urls'] ), 'state' => $cursor['state'] ?? 'pending',

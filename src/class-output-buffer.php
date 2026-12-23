@@ -110,42 +110,6 @@ class GML_Translation_Output_Buffer {
                 return $this->protect_incomplete_translation($html);
             }
 
-            // ── Page-level HTML cache ────────────────────────────────────────────
-            // For non-logged-in visitors, cache the fully translated HTML output
-            // keyed by URL + language. This skips the entire parse → translate →
-            // rebuild pipeline for repeat visits to the same page.
-            //
-            // Logged-in users always get fresh output (admin bar, user-specific
-            // content like "Hello, [name]", WooCommerce cart count, etc.).
-            //
-            // Cache is stored as a WordPress transient (auto-expires after 1 hour).
-            // Invalidated when new translations are saved (queue processor).
-            // Apply the same response safeguards on reads. A warmed URL must
-            // not replace a later request-bound form or a private response.
-            // A site without a proof adapter still has the normal internal
-            // cache. A missing snapshot on a proof-enabled route is a miss.
-            $signed = is_array( $this->cache_proof );
-            $use_page_cache = $this->can_use_page_cache() && (int) http_response_code() === 200
-                && ( $signed || ! has_filter( 'gml_resource_cache_render_start' ) )
-                && $this->html_is_cache_safe( $html );
-            $page_cache_key = '';
-
-            if ( $use_page_cache ) {
-                $page_cache_key = GML_Page_Cache::key( $this->target_lang );
-                // One entry per URL. Bind it to the actual current rendering,
-                // including style and dynamic markup, without storing raw input.
-                $input_digest = hash( 'sha256', $html );
-                $cached = get_transient( $page_cache_key );
-                if ( is_array( $cached ) && ( $cached['input'] ?? null ) === $input_digest
-                    && is_string( $cached['html'] ?? null ) && $this->html_is_cache_safe( $cached['html'] )
-                    && ( $cached['signed'] ?? null ) === $signed
-                    && ( ! $signed || ( GML_Cache_Proof::verify( $cached['html'], $this->cache_proof ) === ''
-                        && $this->cache_proof === GML_Cache_Proof::start( null, $this->target_lang ) ) ) ) {
-                    do_action( 'gml_resource_page_cache_hit' );
-                    return $cached['html'];
-                }
-            }
-
             // ── Safety: skip translation if resources are tight ──────────────────
             // Prevents fatal errors on very large pages (e.g. WooCommerce shop with
             // 200+ products) that could cause a blank page for the visitor.
@@ -166,6 +130,31 @@ class GML_Translation_Output_Buffer {
                 if ( $headroom < max( $needed, 16 * 1024 * 1024 ) ) {
                     return $this->protect_incomplete_translation( $html );
                 }
+            }
+
+            // Bound the work before reading or parsing a signed cache hit.
+            $signed = is_array( $this->cache_proof );
+            $page_cache_key = '';
+            try {
+                if ( $this->cacheable_response( $html, $signed ) ) {
+                    $page_cache_key = GML_Page_Cache::key( $this->target_lang );
+                    $input_digest = hash( 'sha256', $html );
+                    $cached = get_transient( $page_cache_key );
+                    if ( is_array( $cached ) && ( $cached['input'] ?? null ) === $input_digest
+                        && ( $cached['signed'] ?? null ) === $signed
+                        && is_string( $cached['html'] ?? null ) && $cached['html'] !== ''
+                        && strlen( $cached['html'] ) <= 2097152
+                        && $this->current_cached_page( $cached, $signed )
+                        && $this->same_cache_request( $page_cache_key, $cached['html'], $signed ) ) {
+                        do_action( 'gml_resource_page_cache_hit' );
+                        return $cached['html'];
+                    }
+                    unset( $cached );
+                }
+            } catch ( Throwable $unused ) {
+                // Optional storage / proof reads must not abort the response.
+                unset( $cached );
+                $page_cache_key = '';
             }
 
             try {
@@ -201,9 +190,8 @@ class GML_Translation_Output_Buffer {
                 $parser     = new GML_HTML_Parser();
                 $parsed     = $parser->parse( $html_clean );
                 $translated = ( new GML_Translator() )->translate( $parsed, $this->target_lang );
-                $is_index_ready = $this->publication_is_index_ready(
-                    $this->translation_is_index_ready( $translated )
-                );
+                $translation_ready = $this->translation_is_index_ready( $translated );
+                $is_index_ready = $this->publication_is_index_ready( $translation_ready );
                 $result     = $parser->rebuild( $translated );
 
                 // ── Server-side link rewriting ───────────────────────────────
@@ -228,14 +216,20 @@ class GML_Translation_Output_Buffer {
 
                 // ── Store in page-level cache ────────────────────────────────
                 $result = apply_filters( 'gml_resource_cache_rendered_html', $result, $this->cache_proof );
-                // Cache the translated HTML for non-logged-in visitors.
-                // Incomplete pages may be cached, but they carry noindex and no
-                // hreflang. A generation bump invalidates them whenever content
-                // or translation state changes, including Redis-backed caches.
-                if ( $use_page_cache && $page_cache_key && $this->html_is_cache_safe( $result )
-                    && apply_filters( 'gml_resource_cache_can_store', true )
-                    && ( apply_filters( 'gml_translation_frontend_enqueue', true ) || $this->translation_is_index_ready( $translated ) ) ) {
-                    set_transient( $page_cache_key, [ 'input' => $input_digest, 'signed' => $signed, 'html' => $result ], HOUR_IN_SECONDS );
+                if ( $page_cache_key !== '' ) {
+                    try {
+                        if ( is_string( $result ) && strlen( $result ) <= 2097152
+                            && apply_filters( 'gml_resource_cache_can_store', true )
+                            && ( apply_filters( 'gml_translation_frontend_enqueue', true ) || $translation_ready )
+                            && $this->same_cache_request( $page_cache_key, $result, $signed ) ) {
+                            set_transient( $page_cache_key, [
+                                'input' => $input_digest, 'signed' => $signed,
+                                'indexable' => $is_index_ready, 'html' => $result,
+                            ], HOUR_IN_SECONDS );
+                        }
+                    } catch ( Throwable $unused ) {
+                        // A cache write failure does not invalidate a successful translation.
+                    }
                 }
 
                 return $result;
@@ -357,6 +351,30 @@ class GML_Translation_Output_Buffer {
             return $tag . $html;
         }
 
+        private function current_cached_page( array $cached, $signed ) {
+            if ( $signed ) {
+                return GML_Cache_Proof::verify( $cached['html'], $this->cache_proof ) === ''
+                    && $this->cache_proof === GML_Cache_Proof::start( null, $this->target_lang );
+            }
+            // Without an external proof adapter a policy change can still
+            // withdraw publication without changing the source HTML.
+            return is_bool( $cached['indexable'] ?? null )
+                && $cached['indexable'] === $this->publication_is_index_ready( $cached['indexable'] );
+        }
+
+        private function cacheable_response( $html, $signed ) {
+            return ( $signed || ! has_filter( 'gml_resource_cache_render_start' ) )
+                && $this->can_use_page_cache() && (int) http_response_code() === 200
+                && $this->html_is_cache_safe( $html );
+        }
+
+        // Transient filters and concurrent publications can change the
+        // response or the current namespace after the initial lookup.
+        private function same_cache_request( $key, $html, $signed ) {
+            return $key === GML_Page_Cache::key( $this->target_lang )
+                && $this->cacheable_response( $html, $signed );
+        }
+
         /**
          * Shared translated HTML is only safe for anonymous, cacheable GET
          * requests that carry no commerce/session identity or attribution data.
@@ -365,7 +383,8 @@ class GML_Translation_Output_Buffer {
             if ( is_user_logged_in() || strtoupper( (string) ( $_SERVER['REQUEST_METHOD'] ?? 'GET' ) ) !== 'GET' ) {
                 return false;
             }
-            if ( ! empty( $_SERVER['HTTP_AUTHORIZATION'] ) || isset( $_SERVER['PHP_AUTH_USER'] )
+            if ( ! empty( $_SERVER['HTTP_AUTHORIZATION'] ) || ! empty( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] )
+                || isset( $_SERVER['PHP_AUTH_USER'] )
                 || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
                 return false;
             }
@@ -406,8 +425,8 @@ class GML_Translation_Output_Buffer {
                 }
             }
 
-            return ! preg_match(
-                '/(?:\b_wpnonce\b|\bwp_nonce\b|\bcsrf\b|\bnonce\s*=|g-recaptcha|h-captcha|cf-turnstile)/i',
+            return 0 === preg_match(
+                '/(?:\b_wpnonce\b|\bwp_nonce\b|\bcsrf\b|\bnonce\s*=|(?:name|id)\s*=\s*["\x27]?[a-z0-9_.:-]*(?:nonce|csrf)|g-recaptcha|h-captcha|cf-turnstile)/i',
                 (string) $html
             );
         }

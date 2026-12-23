@@ -148,11 +148,13 @@ class GML_Page_Cache {
 
     private static function css_intent( $lock = false ) {
         global $wpdb;
-        $value = $wpdb->get_var( $wpdb->prepare(
+        // get_var() also returns null for an existing empty option.
+        $row = $wpdb->get_row( $wpdb->prepare(
             "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s" . ( $lock ? ' FOR UPDATE' : '' ), self::CSS_INTENT
         ) );
         if ( $wpdb->last_error !== '' ) return false;
-        if ( $value === null ) return [];
+        if ( ! $row ) return [];
+        $value = (string) $row->option_value;
         $parts = explode( '|', $value );
         if ( count( $parts ) !== 3 || ! wp_is_uuid( $parts[0] ) || ! preg_match( '/^[0-9]{1,2}$/D', $parts[1] ) || ! preg_match( '/^[0-9]{1,12}$/D', $parts[2] ) ) return false;
         return [ 'raw' => $value, 'attempts' => (int) $parts[1], 'next_due' => (int) $parts[2] ];
@@ -174,13 +176,15 @@ class GML_Page_Cache {
              ON DUPLICATE KEY UPDATE option_value=VALUES(option_value)", self::CSS_INTENT, $value
         ) );
         if ( $saved === false ) {
-            // Do not withhold normal invalidation if only the intent write failed.
-            if ( GML_Resource_Manifest_Store::tables_ready() && self::invalidate_all_clusters() ) return true;
-            $wpdb->query( $wpdb->prepare(
+            // Retry the marker first. A newer publication may already own it.
+            $saved = $wpdb->query( $wpdb->prepare(
                 "INSERT IGNORE INTO {$wpdb->options} (option_name,option_value,autoload) VALUES (%s,%s,'no')", self::CSS_INTENT, $value
             ) );
-            self::wake_css( time() + 30 );
-            return false;
+            if ( $saved === false ) {
+                // No durable intent could be written. Only try synchronous
+                // registration if the same atomic boundary is available.
+                return self::css_transaction_available() && self::commit_css_change( [] );
+            }
         }
         return self::recover_css_change();
     }
@@ -190,13 +194,44 @@ class GML_Page_Cache {
         catch ( Throwable $error ) { /* Hourly recovery retains the same intent. */ }
     }
 
+    private static function css_transaction_available() {
+        global $wpdb;
+        return GML_Resource_Manifest_Store::tables_ready()
+            && (string) $wpdb->get_var( 'SELECT @@in_transaction' ) === '0' && $wpdb->last_error === '';
+    }
+
+    /** Rotate the namespace and register the matching outbox in one transaction. */
+    private static function commit_css_change( array $item ) {
+        global $wpdb;
+        $invalidated = self::$invalidated;
+        if ( false === $wpdb->query( 'START TRANSACTION' ) ) return false;
+        $done = false;
+        try {
+            if ( self::css_intent( true ) !== $item || ! self::record_cluster_select( '1=1' )
+                || ! self::force_invalidate() ) return false;
+            if ( $item && 1 !== $wpdb->query( $wpdb->prepare(
+                "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value=%s", self::CSS_INTENT, $item['raw']
+            ) ) ) return false;
+            $done = false !== $wpdb->query( 'COMMIT' );
+        } catch ( Throwable $error ) {
+            // Leave the committed intent in place even if an extension throws.
+            return false;
+        } finally {
+            if ( ! $done ) {
+                self::$invalidated = $invalidated;
+                $wpdb->query( 'ROLLBACK' );
+            }
+        }
+        if ( $done ) self::after_commit();
+        return $done;
+    }
+
     /** No adapter calls inside this transaction. Never commit a caller's work. */
     public static function recover_css_change() {
         global $wpdb;
         $item = self::css_intent();
         if ( $item === [] ) return true;
-        if ( ! $item || ! GML_Resource_Manifest_Store::tables_ready()
-            || (string) $wpdb->get_var( 'SELECT @@in_transaction' ) !== '0' || $wpdb->last_error !== '' ) {
+        if ( ! $item || ! self::css_transaction_available() ) {
             self::wake_css( time() + 60 );
             return false;
         }
@@ -204,27 +239,7 @@ class GML_Page_Cache {
             self::wake_css( $item['next_due'] );
             return false;
         }
-        $done = false;
-        if ( false !== $wpdb->query( 'START TRANSACTION' ) ) {
-            try {
-                $locked = self::css_intent( true );
-                if ( $locked === $item && self::invalidate_all_clusters()
-                    && 1 === $wpdb->query( $wpdb->prepare(
-                        "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value=%s", self::CSS_INTENT, $item['raw']
-                    ) ) ) {
-                    $done = false !== $wpdb->query( 'COMMIT' );
-                }
-            } catch ( Throwable $error ) {
-                // Leave the committed intent in place even if an extension throws.
-                $done = false;
-            } finally {
-                if ( ! $done ) $wpdb->query( 'ROLLBACK' );
-            }
-        }
-        if ( $done ) {
-            self::after_commit();
-            return true;
-        }
+        if ( self::commit_css_change( $item ) ) return true;
         // Successful registration removes this exact intent atomically. On
         // failure, back off without overwriting a later publication's token.
         $attempts = min( 99, $item['attempts'] + 1 );
