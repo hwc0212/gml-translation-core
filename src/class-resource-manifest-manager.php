@@ -346,7 +346,7 @@ final class GML_Resource_Manifest_Manager {
         if ( $css && ! self::$global_bumped ) {
             // The rendered stylesheet still changes. Retain normal cache epochs,
             // external outbox and the separate page-cache hook, never reset readiness.
-            $ok = GML_Page_Cache::invalidate_all_clusters();
+            $ok = GML_Page_Cache::register_css_change();
             self::change_note( $before, $ok ? 'custom_css_only' : 'custom_css_cache_error', $ids );
             return;
         }

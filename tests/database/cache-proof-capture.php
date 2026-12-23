@@ -46,16 +46,23 @@ add_filter('pre_http_request',static function($pre,$args,$url)use(&$mode,&$calls
   return ['response'=>['code'=>200],'headers'=>$headers,'body'=>$html,'cookies'=>[]];
  }
  if($mode==='page-hit'){
+  // Supply a genuinely sealed matching entry. The stored response must
+  // predate this inspection, so it cannot satisfy same-response capture.
+  remove_action('gml_cache_proof_sealed',['GML_Cache_Proof_Capture','sealed'],10);
+  $cached=GML_Cache_Proof::seal($html,$snapshot);
+  GML_Cache_Proof_Capture::register_hooks();
   $fixture=new class(false) extends GML_Translation_Output_Buffer {
-   public function cached($html){$this->target_lang='fr';return $this->process_buffer($html);}
+   public function cached($html){$this->target_lang='en';return $this->process_buffer($html);}
    protected function can_use_page_cache(){return true;}
   };
-  $transient=GML_Page_Cache::key('fr');
-  $serve=static function()use($html){return $html;};
+  $property=new ReflectionProperty(GML_Translation_Output_Buffer::class,'cache_proof');
+  $property->setAccessible(true);$property->setValue($fixture,$snapshot);
+  $transient=GML_Page_Cache::key('en');
+  $serve=static function()use($html,$cached){return ['input'=>hash('sha256',$html),'signed'=>true,'html'=>$cached];};
   add_filter('pre_transient_'.$transient,$serve);
   $output=$fixture->cached($html);
   remove_filter('pre_transient_'.$transient,$serve);
-  gml_db_assert($output===$html,'GML page cache fast path retains the cached body unchanged');
+  gml_db_assert($cached!==$html && $output===$cached,'GML page cache fast path retains the cached body unchanged');
   return ['response'=>['code'=>200],'headers'=>['content-type'=>'text/html'],'body'=>$output,'cookies'=>[]];
  }
  if($mode==='no-seal'||$mode==='rejected'){
@@ -94,6 +101,7 @@ add_filter('pre_http_request',static function($pre,$args,$url)use(&$mode,&$calls
 // Match independent HTTP requests' database option types, not freshly updated PHP-native values.
 wp_cache_flush();
 // Resolve ordinary version metadata before the operation-side-effect assertion.
+wp_salt('auth'); // Fresh WP test sites lazily persist this on the first seal.
 GML_Cache_Proof::snapshot($r,'en',get_permalink($id));
 $before=capture_business();$out=GML_Cache_Proof_Capture::run($r,'en');
 if(is_wp_error($out))throw new RuntimeException($out->get_error_code().':'.$out->get_error_message());

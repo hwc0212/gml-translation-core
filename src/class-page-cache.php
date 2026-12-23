@@ -142,6 +142,101 @@ class GML_Page_Cache {
         return self::record_cluster_select( '1=1' ) && self::force_invalidate();
     }
 
+    // One coalesced CSS registration intent, separate from per-URL delivery.
+    // Read from the DB so a stale object cache cannot erase a newer save.
+    const CSS_INTENT = 'gml_cache_css_registration';
+
+    private static function css_intent( $lock = false ) {
+        global $wpdb;
+        $value = $wpdb->get_var( $wpdb->prepare(
+            "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s" . ( $lock ? ' FOR UPDATE' : '' ), self::CSS_INTENT
+        ) );
+        if ( $wpdb->last_error !== '' ) return false;
+        if ( $value === null ) return [];
+        $parts = explode( '|', $value );
+        if ( count( $parts ) !== 3 || ! wp_is_uuid( $parts[0] ) || ! preg_match( '/^[0-9]{1,2}$/D', $parts[1] ) || ! preg_match( '/^[0-9]{1,12}$/D', $parts[2] ) ) return false;
+        return [ 'raw' => $value, 'attempts' => (int) $parts[1], 'next_due' => (int) $parts[2] ];
+    }
+
+    public static function css_registration_status() {
+        $pending = self::css_intent();
+        if ( $pending === false ) return [ 'state' => 'unavailable' ];
+        if ( ! $pending ) return [];
+        return [ 'state' => 'pending', 'attempts' => $pending['attempts'], 'next_due' => $pending['next_due'] ];
+    }
+
+    /** Native CSS has already been saved. Persist intent before bulk registration. */
+    public static function register_css_change() {
+        global $wpdb;
+        $value = wp_generate_uuid4() . '|0|' . time();
+        $saved = $wpdb->query( $wpdb->prepare(
+            "INSERT INTO {$wpdb->options} (option_name,option_value,autoload) VALUES (%s,%s,'no')
+             ON DUPLICATE KEY UPDATE option_value=VALUES(option_value)", self::CSS_INTENT, $value
+        ) );
+        if ( $saved === false ) {
+            // Do not withhold normal invalidation if only the intent write failed.
+            if ( GML_Resource_Manifest_Store::tables_ready() && self::invalidate_all_clusters() ) return true;
+            $wpdb->query( $wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name,option_value,autoload) VALUES (%s,%s,'no')", self::CSS_INTENT, $value
+            ) );
+            self::wake_css( time() + 30 );
+            return false;
+        }
+        return self::recover_css_change();
+    }
+
+    private static function wake_css( $due ) {
+        try { GML_Resource_Cache_Worker::wake( $due ); }
+        catch ( Throwable $error ) { /* Hourly recovery retains the same intent. */ }
+    }
+
+    /** No adapter calls inside this transaction. Never commit a caller's work. */
+    public static function recover_css_change() {
+        global $wpdb;
+        $item = self::css_intent();
+        if ( $item === [] ) return true;
+        if ( ! $item || ! GML_Resource_Manifest_Store::tables_ready()
+            || (string) $wpdb->get_var( 'SELECT @@in_transaction' ) !== '0' || $wpdb->last_error !== '' ) {
+            self::wake_css( time() + 60 );
+            return false;
+        }
+        if ( $item['next_due'] > time() ) {
+            self::wake_css( $item['next_due'] );
+            return false;
+        }
+        $done = false;
+        if ( false !== $wpdb->query( 'START TRANSACTION' ) ) {
+            try {
+                $locked = self::css_intent( true );
+                if ( $locked === $item && self::invalidate_all_clusters()
+                    && 1 === $wpdb->query( $wpdb->prepare(
+                        "DELETE FROM {$wpdb->options} WHERE option_name=%s AND option_value=%s", self::CSS_INTENT, $item['raw']
+                    ) ) ) {
+                    $done = false !== $wpdb->query( 'COMMIT' );
+                }
+            } catch ( Throwable $error ) {
+                // Leave the committed intent in place even if an extension throws.
+                $done = false;
+            } finally {
+                if ( ! $done ) $wpdb->query( 'ROLLBACK' );
+            }
+        }
+        if ( $done ) {
+            self::after_commit();
+            return true;
+        }
+        // Successful registration removes this exact intent atomically. On
+        // failure, back off without overwriting a later publication's token.
+        $attempts = min( 99, $item['attempts'] + 1 );
+        $due = time() + min( 3600, 30 * ( 2 ** min( 7, $attempts - 1 ) ) );
+        $wpdb->query( $wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value=%s WHERE option_name=%s AND option_value=%s",
+            wp_generate_uuid4() . '|' . $attempts . '|' . $due, self::CSS_INTENT, $item['raw']
+        ) );
+        self::wake_css( $due );
+        return false;
+    }
+
     private static function record_cluster_select( $where, $readiness_only = false ) {
         global $wpdb;
         $table = GML_Resource_Manifest_Store::manifest_table();

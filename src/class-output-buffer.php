@@ -120,15 +120,29 @@ class GML_Translation_Output_Buffer {
             //
             // Cache is stored as a WordPress transient (auto-expires after 1 hour).
             // Invalidated when new translations are saved (queue processor).
-            $use_page_cache = $this->can_use_page_cache();
+            // Apply the same response safeguards on reads. A warmed URL must
+            // not replace a later request-bound form or a private response.
+            // A site without a proof adapter still has the normal internal
+            // cache. A missing snapshot on a proof-enabled route is a miss.
+            $signed = is_array( $this->cache_proof );
+            $use_page_cache = $this->can_use_page_cache() && (int) http_response_code() === 200
+                && ( $signed || ! has_filter( 'gml_resource_cache_render_start' ) )
+                && $this->html_is_cache_safe( $html );
             $page_cache_key = '';
 
             if ( $use_page_cache ) {
                 $page_cache_key = GML_Page_Cache::key( $this->target_lang );
-                $cached_html    = get_transient( $page_cache_key );
-                if ( $cached_html !== false ) {
+                // One entry per URL. Bind it to the actual current rendering,
+                // including style and dynamic markup, without storing raw input.
+                $input_digest = hash( 'sha256', $html );
+                $cached = get_transient( $page_cache_key );
+                if ( is_array( $cached ) && ( $cached['input'] ?? null ) === $input_digest
+                    && is_string( $cached['html'] ?? null ) && $this->html_is_cache_safe( $cached['html'] )
+                    && ( $cached['signed'] ?? null ) === $signed
+                    && ( ! $signed || ( GML_Cache_Proof::verify( $cached['html'], $this->cache_proof ) === ''
+                        && $this->cache_proof === GML_Cache_Proof::start( null, $this->target_lang ) ) ) ) {
                     do_action( 'gml_resource_page_cache_hit' );
-                    return $cached_html;
+                    return $cached['html'];
                 }
             }
 
@@ -221,7 +235,7 @@ class GML_Translation_Output_Buffer {
                 if ( $use_page_cache && $page_cache_key && $this->html_is_cache_safe( $result )
                     && apply_filters( 'gml_resource_cache_can_store', true )
                     && ( apply_filters( 'gml_translation_frontend_enqueue', true ) || $this->translation_is_index_ready( $translated ) ) ) {
-                    set_transient( $page_cache_key, $result, HOUR_IN_SECONDS );
+                    set_transient( $page_cache_key, [ 'input' => $input_digest, 'signed' => $signed, 'html' => $result ], HOUR_IN_SECONDS );
                 }
 
                 return $result;
@@ -351,7 +365,8 @@ class GML_Translation_Output_Buffer {
             if ( is_user_logged_in() || strtoupper( (string) ( $_SERVER['REQUEST_METHOD'] ?? 'GET' ) ) !== 'GET' ) {
                 return false;
             }
-            if ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) {
+            if ( ! empty( $_SERVER['HTTP_AUTHORIZATION'] ) || isset( $_SERVER['PHP_AUTH_USER'] )
+                || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
                 return false;
             }
             if ( GML_Page_Cache::has_tracking_parameters( $_SERVER['REQUEST_URI'] ?? '/' ) ) {

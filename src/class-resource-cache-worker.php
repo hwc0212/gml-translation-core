@@ -82,7 +82,8 @@ final class GML_Resource_Cache_Worker {
                 'offset' => $cursor['offset'] ?? 0, 'providers' => $cursor['providers'] ?? [],
             ];
         }
-        return [ 'providers' => is_array( $adapters ) ? array_keys( $adapters ) : [], 'pending_count' => $count,
+        return [ 'css_registration' => GML_Page_Cache::css_registration_status(),
+            'providers' => is_array( $adapters ) ? array_keys( $adapters ) : [], 'pending_count' => $count,
             'oldest_pending_at' => isset( $age->oldest ) ? (int) $age->oldest : null,
             'legacy_pending_without_timestamp' => (int) ( $age->undated ?? 0 ),
             'scope' => 'anonymous_public_url_only', 'next_run' => wp_next_scheduled( self::CONTINUE_HOOK ),
@@ -113,6 +114,9 @@ final class GML_Resource_Cache_Worker {
         if ( ! wp_doing_cron() || ! GML_Resource_Manifest_Store::tables_ready() ) return;
         global $wpdb;
         if ( (string) $wpdb->get_var( 'SELECT @@in_transaction' ) !== '0' ) return;
+        // The registration fence is independent of adapter availability and
+        // serializes with the CSS publisher. The delivery lease still guards I/O.
+        GML_Page_Cache::recover_css_change();
         $adapters = apply_filters( 'gml_resource_cluster_cache_adapters', [] );
         if ( ! is_array( $adapters ) || ! $adapters || array_filter( $adapters, 'is_callable' ) !== $adapters ) {
             $old = (array) get_option( 'gml_resource_cache_worker_status', [] );
