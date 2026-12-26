@@ -80,24 +80,21 @@ $wpdb->query( $wpdb->prepare( "INSERT INTO $table (option_name,option_value,auto
 gml_db_assert( ( GML_Page_Cache::css_registration_status()['state'] ?? '' ) === 'unavailable', 'corrupt empty marker is not idle' );
 // Diagnostics deliberately show the oldest 20 rows. In a populated fixture the
 // new page may be outside that window. Check its actual token independently.
-$sampled = GML_Page_Cache::pending_clusters( 20 );
-$probe = null;
-foreach ( $sampled as $entry ) {
-    if ( ! $entry['resource_id'] ) continue;
-    if ( ! $probe || (int) $manifest->id === $entry['resource_id'] ) $probe = $entry;
-}
-gml_db_assert( $probe !== null, 'a current resource is available in the diagnostic window' );
 gml_db_assert( GML_Page_Cache::register_css_change(), 'new CSS replaces a damaged marker' );
 $current = GML_Page_Cache::epoch( $manifest->id );
 gml_db_assert( $current !== $expected && GML_Page_Cache::token_matches( GML_Page_Cache::CLUSTER_PREFIX . $manifest->id, $current ), 'new page has the current registration even outside the diagnostic window' );
-$probe_id = $probe['resource_id'];
+// Worker-recovery fixtures also leave historical outbox rows without a live
+// manifest. As in the worker, locate their cursors by the outbox key, not id 0.
+$probe = GML_Page_Cache::pending_clusters( 1 )[0] ?? [];
+$probe_id = (int) substr( $probe['name'] ?? '', strlen( GML_Page_Cache::CLUSTER_PREFIX ) );
+gml_db_assert( $probe_id > 0, 'a cache entry is available in the diagnostic window' );
 $cursor = GML_Resource_Cache_Worker::CURSOR_PREFIX . $probe_id;
 $previous = get_option( $cursor, null );
 try {
-    update_option( $cursor, [ 'token' => $probe['token'], 'state' => 'failed', 'offset' => 7, 'providers' => [ 'previous' => [] ] ] );
-    $sample = array_column( GML_Resource_Cache_Worker::diagnostics()['pending_sample'], null, 'resource_id' );
-    $row = $sample[$probe_id] ?? [];
-    gml_db_assert( $row && $row['token'] !== $probe['token'] && $row['state'] === 'pending' && $row['offset'] === 0 && ! $row['providers'], 'new token never inherits old diagnostic progress' );
+    $stale = $probe_id === (int) $manifest->id ? $expected : wp_generate_uuid4();
+    update_option( $cursor, [ 'token' => $stale, 'state' => 'failed', 'offset' => 7, 'providers' => [ 'previous' => [] ] ] );
+    $row = GML_Resource_Cache_Worker::diagnostics()['pending_sample'][0] ?? [];
+    gml_db_assert( $row && $row['token'] === $probe['token'] && $row['token'] !== $stale && $row['state'] === 'pending' && $row['offset'] === 0 && ! $row['providers'], 'new token never inherits old diagnostic progress' );
     gml_db_assert( GML_Resource_Cache_Worker::cursor( $probe_id )['offset'] === 7, 'diagnostic does not mutate old work' );
 } finally {
     if ( $previous === null ) delete_option( $cursor );
