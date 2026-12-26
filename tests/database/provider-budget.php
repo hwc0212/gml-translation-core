@@ -36,12 +36,19 @@ function budget_fixture( $engine, $mode, array $texts, $type = 'text' ) {
         preg_match_all( '/^\[\d+\] /m', $prompt, $matches );
         $count = max( 1, count( $matches[0] ) );
         $limit = $mode === 'always_limit' || ( in_array( $mode, [ 'raise', 'limit_partial', 'limit_timeout' ], true ) && count( $requests ) === 1 )
-            || ( $mode === 'split' && $count > 3 ) || ( $mode === 'single' && $count > 1 );
+            || ( in_array( $mode, [ 'split', 'split_pollution' ], true ) && $count > 3 ) || ( $mode === 'single' && $count > 1 );
         $output = $count === 1 ? 'Pumpe' : implode( "\n", array_map( static function( $i ) { return '[' . $i . '] Pumpe'; }, range( 1, $count ) ) );
         if ( $mode === 'partial' ) $output = '[1] Pumpe';
         if ( $mode === 'limit_partial' && count( $requests ) > 1 ) $output = '[1] Pumpe';
         if ( $mode === 'duplicate' ) $output = "[1] Pumpe\n[1] Rohr\n[2] Ventil";
+        if ( $mode === 'empty_duplicate' ) $output = "[1] \n[1] Rohr\n[2] Ventil";
+        if ( $mode === 'trailing_marker' ) $output = "[1] Pumpe\n[2] Rohr\n[3]";
+        if ( $mode === 'inner_marker' ) $output = "[1] Pumpe\n   [1] Rohr\n[2] Ventil";
         if ( $mode === 'pollution' ) $output = 'WordPress Gemini OpenAI';
+        if ( $mode === 'multiline' ) $output = "[1] Zeile eins\r\nZeile zwei\r\n  [2] Ventil";
+        if ( $mode === 'split_pollution' && strpos( $prompt, 'Valve' ) !== false ) {
+            $output = preg_replace( '/Pumpe$/', 'WordPress Gemini OpenAI', $output );
+        }
         if ( $mode === 'preserve' ) $output = $prompt;
         if ( $mode === 'format_order' ) $output = 'Anzahl %d Name %s';
         if ( $mode === 'format_precision' ) $output = 'Wert %0.2f';
@@ -92,7 +99,7 @@ foreach ( [ 'gemini', 'deepseek' ] as $engine ) {
     }
     list( $result, $requests ) = budget_fixture( $engine, 'single', [ 'Pump', 'Valve' ] );
     gml_db_assert( count( $result ?? [] ) === 2 && count( $requests ) === 4, "$engine final single-item fallback is bounded" );
-    foreach ( [ 'always_limit', 'malformed', 'partial', 'duplicate', 'timeout', 'limit_partial', 'limit_timeout' ] as $mode ) {
+    foreach ( [ 'always_limit', 'malformed', 'partial', 'duplicate', 'empty_duplicate', 'trailing_marker', 'inner_marker', 'timeout', 'limit_partial', 'limit_timeout' ] as $mode ) {
         list( $result, $requests, $error ) = budget_fixture( $engine, $mode, [ 'Pump', 'Valve' ] );
         gml_db_assert( $result === null, "$engine $mode never returns partial items" );
         if ( $mode === 'always_limit' ) gml_db_assert( $error['code'] === 'output_limit' && count( $requests ) <= 4, "$engine exhausted output is explicit, not repeated forever" );
@@ -105,6 +112,13 @@ foreach ( [ 'gemini', 'deepseek' ] as $engine ) {
     gml_db_assert( $result === null && $error['code'] === 'protected_term', "$engine changed structural tokens rejected" );
     list( $result, , $error ) = budget_fixture( $engine, 'pollution', [ 'Pump' ] );
     gml_db_assert( $result === null && $error['code'] === 'translation_contamination', "$engine prompt leakage rejected" );
+    list( $result ) = budget_fixture( $engine, 'multiline', [ 'First line and another', 'Valve' ] );
+    gml_db_assert( $result === [ "Zeile eins\nZeile zwei", 'Ventil' ], "$engine multiline values and indented identifiers map cleanly" );
+    foreach ( [ [ 'Pump','Pump','Valve' ], [ 'Pump','Pipe','Tube','Valve' ] ] as $sources ) {
+        list( $result, , $error ) = budget_fixture( $engine, 'split_pollution', $sources );
+        gml_db_assert( $result === null && $error['code'] === 'translation_contamination'
+            && $error['item_index'] === count( $sources ) - 1, "$engine identifies the original queue item after deduplication or splitting" );
+    }
     list( $result, $requests ) = budget_fixture( $engine, 'preserve', [ str_repeat( 'Long source ', 900 ) ] );
     $budget = $requests[0]['generationConfig']['maxOutputTokens'] ?? $requests[0]['max_tokens'];
     gml_db_assert( count( $result ?? [] ) === 1 && $budget === 8192, "$engine long source uses capped dynamic budget" );

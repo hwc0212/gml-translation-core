@@ -84,6 +84,73 @@ $diag_before=GML_Page_Cache::pending_clusters();$wake=wp_next_scheduled(GML_Reso
 GML_Resource_Cache_Worker::diagnostics();
 gml_db_assert(GML_Page_Cache::pending_clusters()===$diag_before && wp_next_scheduled(GML_Resource_Cache_Worker::CONTINUE_HOOK)===$wake,'diagnostic read does not purge, schedule or acknowledge');
 gml_db_assert($GLOBALS['gml_test_http_calls']===0,'outbox mutation, mock worker and diagnostics never call a model or HTTP provider');
+
+// A read failure must not masquerade as an empty outbox or a fresh cursor.
+foreach ( [ 'scan', 'cursor', 'retry' ] as $test ) {
+    cache_fixture_reset( $ids );
+    GML_Page_Cache::invalidate_resources( [ $ids[0] ] );
+    $plan = GML_Page_Cache::pending_clusters()[0];
+    $calls = 0;
+    $adapter = static function() use ( &$calls ) { $calls++; return true; };
+    $key = GML_Resource_Cache_Worker::CURSOR_PREFIX . $ids[0];
+    $previous = [ 'offset'=>2, 'token'=>$plan['token'], 'state'=>'retry', 'ack_attempts'=>2 ];
+    update_option( $key, $previous, false );
+    wp_clear_scheduled_hook( GML_Resource_Cache_Worker::CONTINUE_HOOK );
+    $injected = false;
+    $fault = static function( $sql ) use ( $wpdb, $test, $key, &$injected ) {
+        $prefix = $test === 'scan' ? 'SELECT d.option_id,d.option_name' : "SELECT option_value FROM {$wpdb->options} WHERE option_name='$key'";
+        if ( !$injected && strpos( $sql, $prefix ) === 0 ) {
+            $injected = true;
+            return 'SELECT id FROM missing_cache_read_fixture';
+        }
+        return $sql;
+    };
+    $suppressed = $wpdb->suppress_errors( true );
+    add_filter( 'query', $fault );
+    try {
+        if ( $test === 'retry' ) $retry = GML_Resource_Cache_Worker::retry( $ids[0] );
+        else GML_Resource_Cache_Worker::run();
+    } finally { remove_filter( 'query', $fault ); $wpdb->suppress_errors( $suppressed ); }
+    $status = get_option( 'gml_resource_cache_worker_status' );
+    gml_db_assert( $injected && !$calls && GML_Resource_Cache_Worker::cursor( $ids[0] ) === $previous
+        && GML_Page_Cache::token_matches( $plan['name'], $plan['token'] )
+        && ( $test === 'retry' ? !$retry : ( $status['state'] === 'outbox_read_failed' && wp_next_scheduled( GML_Resource_Cache_Worker::CONTINUE_HOOK ) ) ),
+        'preserve progress after cache read failure ' . $test );
+    GML_Resource_Cache_Worker::run();
+    gml_db_assert( GML_Page_Cache::pending_clusters() === [] && $calls === count( $plan['urls'] ), 'healthy read resumes ' . $test );
+}
+
+// Even a legacy adapter's confirmation cannot stand in for durable outbox removal.
+cache_fixture_reset($ids);
+GML_Page_Cache::invalidate_resources([$ids[0]]);
+$ack_calls=0;
+$adapter=static function()use(&$ack_calls){$ack_calls++;return true;};
+$plan=GML_Page_Cache::pending_clusters()[0];
+$fault=static function($sql)use($wpdb,$plan){
+    if(strpos($sql,"DELETE FROM {$wpdb->options} WHERE option_name=")===0 && strpos($sql,$plan['name'])!==false)
+        return 'DELETE FROM missing_cache_ack_fixture WHERE id=0';
+    return $sql;
+};
+$suppressed=$wpdb->suppress_errors(true);
+add_filter('query',$fault);
+try {
+    GML_Resource_Cache_Worker::run();
+    $failed_ack=GML_Resource_Cache_Worker::cursor($ids[0]);
+    gml_db_assert(($failed_ack['state']??'')==='retry' && ($failed_ack['ack_attempts']??0)===1
+        && $failed_ack['next_due']>=time()+25 && GML_Page_Cache::token_matches($plan['name'],$plan['token']),
+        'failed legacy confirmation retains token with bounded ack retry');
+    for($i=1;$i<GML_Resource_Cache_Worker::MAX_ATTEMPTS;$i++){
+        $retry=GML_Resource_Cache_Worker::cursor($ids[0]);
+        $retry['next_due']=0;
+        update_option(GML_Resource_Cache_Worker::CURSOR_PREFIX.$ids[0],$retry,false);
+        GML_Resource_Cache_Worker::run();
+    }
+} finally { remove_filter('query',$fault);$wpdb->suppress_errors($suppressed); }
+gml_db_assert(GML_Resource_Cache_Worker::cursor($ids[0])['state']==='failed' && count($plan['urls'])===$ack_calls,'stop repeated ack failures without replaying successful URLs');
+gml_db_assert(GML_Resource_Cache_Worker::retry($ids[0]),'explicit retry permitted after recovery');
+GML_Resource_Cache_Worker::run();
+gml_db_assert(GML_Page_Cache::pending_clusters()===[] && count($plan['urls'])===$ack_calls,'failed ack recovers without additional adapter calls');
+
 echo "OK cache worker verification and post-commit regressions\n";
 // A signed marker must stay with the exact HTML whose render it fenced.
 remove_filter('wp_doing_cron','__return_true');

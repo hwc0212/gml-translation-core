@@ -683,45 +683,7 @@ class GML_Translation_Output_Buffer {
      * link inside this WordPress installation.
      */
     protected function rewrite_single_url( $url, $home_origin, $prefix, $lang_pattern, array $excluded_paths = [] ) {
-        // Path-relative URLs already resolve against the current language page.
-        // Leave ambiguous URL syntax intact instead of changing its destination.
-        if ( $url === '' || preg_match( '/[\x00-\x20\x7f\\\\]/', $url )
-            || preg_match( '#/(?:\.|%2e){1,2}(?:/|[?\#]|$)#i', $url ) ) {
-            return $url;
-        }
-        $is_absolute = preg_match( '#^https?://#i', $url ) || strpos( $url, '//' ) === 0;
-        if ( ! $is_absolute && $url[0] !== '/' ) return $url;
-
-        $path = $is_absolute ? GML_URL_Helper::internal_absolute_path( $url ) : $url;
-        if ( $path === null ) return $url;
-
-        $pathname = substr( $path, 0, strcspn( $path, '?#' ) );
-        $home_path = GML_URL_Helper::get_home_path();
-        if ( $home_path !== '' && $pathname !== $home_path && strpos( $pathname, $home_path . '/' ) !== 0 ) return $url;
-
-        // Configured content/upload locations can differ from wp-content.
-        $checked_path = rawurldecode( $pathname );
-        foreach ( $excluded_paths as $excluded ) {
-            if ( strcasecmp( $checked_path, $excluded ) === 0 || stripos( $checked_path, $excluded . '/' ) === 0 ) return $url;
-        }
-
-        $relative = rawurldecode( GML_URL_Helper::strip_home_path( $pathname ) );
-        if ( preg_match( '#^/(wp-admin|wp-login\.php|wp-json|wp-cron(?:\.php)?|wp-content|wp-includes)(/|$)#i', $relative )
-            || preg_match( '#^/(' . $lang_pattern . ')(/|$)#i', $relative )
-            || preg_match( '#(?:^|/)feed(?:/|$)#i', $relative )
-            || preg_match( '#' . GML_URL_Helper::navigation_file_pattern() . '#i', $relative ) ) {
-            return $url;
-        }
-        $query = wp_parse_url( $url, PHP_URL_QUERY );
-        $parameters = [];
-        if ( is_string( $query ) ) parse_str( $query, $parameters );
-        foreach ( array_keys( $parameters ) as $name ) {
-            if ( preg_match( '/^(wc-ajax|action|rest_route|feed)$/i', $name ) ) return $url;
-        }
-
-        // Carry the original query and fragment through without re-encoding.
-        $new_path = $prefix . ltrim( GML_URL_Helper::strip_home_path( $pathname ), '/' ) . substr( $path, strlen( $pathname ) );
-        return $is_absolute ? home_url( $new_path ) : GML_URL_Helper::to_root_relative_path( $new_path );
+        return GML_URL_Helper::localize_navigation_url( $url, $prefix, $lang_pattern, $excluded_paths );
     }
 
     /**

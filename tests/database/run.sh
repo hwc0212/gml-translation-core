@@ -62,6 +62,10 @@ run_scenario php "$ROOT/technical-queue.php"
 run_scenario php "$ROOT/token-efficiency.php"
 run_scenario php "$ROOT/provider-budget.php"
 run_scenario php "$ROOT/queue-budget.php"
+expected_scenarios=$((expected_scenarios + 1))
+run_scenario php "$ROOT/worker-integrity.php"
+expected_scenarios=$((expected_scenarios + 1))
+run_scenario php "$ROOT/explicit-integrity.php"
 run_scenario php "$ROOT/memory-missing-only.php"
 run_scenario php "$ROOT/manifest-queue-gap.php"
 run_scenario php "$ROOT/memory-missing-concurrency.php" prepare

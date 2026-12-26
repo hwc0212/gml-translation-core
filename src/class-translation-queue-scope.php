@@ -6,6 +6,15 @@ class GML_Translation_Queue_Scope {
     const NORMAL_OPTION = 'gml_translation_normal_queue_enabled';
     const SAMPLE_PAUSED_OPTION = 'gml_translation_retry_sample_paused';
 
+    public static function current_source() {
+        return GML_Language_Utils::normalize_code( get_option( 'gml_source_lang', 'en' ) );
+    }
+
+    public static function matches_source( array $row ) {
+        $source = self::current_source();
+        return $source !== '' && $source === ( $row['source_lang'] ?? '' ) && $source !== ( $row['target_lang'] ?? '' );
+    }
+
     public static function normal_enabled() {
         // Legacy sample-only runs must not expand to the full queue on upgrade.
         return (bool) get_option( self::NORMAL_OPTION, ! get_option( 'gml_translation_retry_sample_ids', [] ) );

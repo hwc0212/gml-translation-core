@@ -53,7 +53,8 @@ final class GML_Manual_Translation {
         return in_array($job['state']??'',['accepted','generating','waiting'],true) && ($job['expires']??0)>time() ? (int)($job['id']??0) : 0;
     }
     /** Read accepted work after acquiring the provider lease; request caches may be stale. */
-    public static function pending_id_from_storage() {
+    public static function pending_id_from_storage( &$job = null ) {
+        $job = [];
         global $wpdb;
         $raw = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", self::JOB ) );
         if ( $wpdb->last_error !== '' ) return new WP_Error( 'manual_job_read', 'The current explicit AI request could not be read safely.' );
@@ -73,11 +74,13 @@ final class GML_Manual_Translation {
         $lock=GML_Atomic_Option_Lock::acquire(GML_Queue_Processor::LOCK_OPTION,30);
         if(!$lock) return new WP_Error('worker_busy','A worker request is already running. Retry when it finishes.');
         try {
-            if(self::pending_id()) return new WP_Error('manual_busy','Another explicit item is being processed.');
+            $pending = self::pending_id_from_storage( $previous );
+            if ( is_wp_error( $pending ) ) return $pending;
+            if ( $pending ) return new WP_Error('manual_busy','Another explicit item is being processed.');
             $snapshot=self::snapshot($id);
-            if(!$snapshot || !hash_equals(self::token($snapshot),(string)$expected)) return new WP_Error('source_conflict','The source or translation changed. Refresh and review it again.');
+            if(!$snapshot || !GML_Translation_Queue_Scope::matches_source( $snapshot['queue'] )
+                || !hash_equals(self::token($snapshot),(string)$expected)) return new WP_Error('source_conflict','The source or translation changed. Refresh and review it again.');
             if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ] ) ) return new WP_Error( 'manual_publish_protected', 'This source is protected for manual publishing. No AI request was created.' );
-            $previous=self::job();
             if(($previous['requested_at']??0)>time()-30) return new WP_Error('rate_limited','Wait 30 seconds before another explicit request.');
             if(!in_array($snapshot['queue']['target_lang'],GML_Language_Utils::enabled_local_target_codes(),true)) return new WP_Error('language_disabled','This local language is disabled.');
             global $wpdb;
@@ -86,7 +89,8 @@ final class GML_Manual_Translation {
             if(!GML_Resource_Approval::transaction_health(true)['ready'] || (int)$wpdb->get_var('SELECT @@in_transaction')!==0) return new WP_Error('transaction_unavailable','Transactional storage is required.');
             if($wpdb->query('START TRANSACTION')===false) return new WP_Error('transaction_unavailable','Could not begin the request.');
             $fresh=self::snapshot($id,true);
-            if(!$fresh || !hash_equals((string)$expected,self::token($fresh))) {
+            if(!$fresh || !hash_equals((string)$expected,self::token($fresh))
+                || ! GML_Atomic_Option_Lock::refresh( GML_Queue_Processor::LOCK_OPTION, $lock, 30 ) ) {
                 $wpdb->query('ROLLBACK');
                 return new WP_Error('source_conflict','The source or translation changed. Refresh and review it again.');
             }
@@ -118,9 +122,16 @@ final class GML_Manual_Translation {
     /** Existing auto/manual/held text gets a candidate, never an implicit overwrite. */
     public static function accept_result($item,$text) {
         $id=(int)$item->id;
-        $job=self::job();
+        $pending = self::pending_id_from_storage( $job );
+        if ( $pending !== $id ) {
+            if ( $pending === 0 && (int) ( $job['id'] ?? 0 ) === $id && ( $job['state'] ?? '' ) === 'generating' ) {
+                self::set_state( $id, 'failed', [ 'error'=>'manual_expired' ] );
+            }
+            return false;
+        }
         $snapshot=self::snapshot($id);
-        if(!$snapshot || !hash_equals((string)($job['snapshot']??''),self::token($snapshot))) {
+        if(!$snapshot || !GML_Translation_Queue_Scope::matches_source( $snapshot['queue'] )
+            || !hash_equals((string)($job['snapshot']??''),self::token($snapshot))) {
             self::set_state($id,'failed',['error'=>'source_conflict']);
             return false;
         }
@@ -132,15 +143,30 @@ final class GML_Manual_Translation {
             global $wpdb;
             $name='gml_translation_candidate_'.$id;
             $count=(int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s",$wpdb->esc_like('gml_translation_candidate_').'%'));
+            if ( $wpdb->last_error !== '' ) {
+                self::set_state( $id, 'failed', [ 'error'=>'candidate_read_failed' ] );
+                return false;
+            }
             if($count>=100 && get_option($name,null)===null) {
                 self::set_state($id,'failed',['error'=>'candidate_capacity_review_existing']);
                 return false;
             }
-            update_option($name,['text'=>$text,'snapshot'=>$job['snapshot'],'created_at'=>time()],false);
+            $candidate = [ 'text'=>$text, 'snapshot'=>$job['snapshot'], 'created_at'=>time() ];
+            if ( ! update_option( $name, $candidate, false ) ) {
+                // WordPress also returns false for an unchanged value. Confirm it in storage.
+                $stored = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s", $name ) );
+                if ( $stored !== maybe_serialize( $candidate ) ) {
+                    self::set_state( $id, 'failed', [ 'error'=>'candidate_write_failed' ] );
+                    return false;
+                }
+            }
             self::set_state($id,'candidate',['candidate'=>$text]);
             return true;
         }
-        $guard=static function() use($id,$job) { $now=self::snapshot($id,true); return $now && hash_equals($job['snapshot'],self::token($now)); };
+        $guard=static function() use($id,$job) {
+            $now=self::snapshot($id,true);
+            return $now && hash_equals($job['snapshot'],self::token($now)) && self::pending_id_from_storage() === $id;
+        };
         $saved=GML_Translation_Memory::insert_missing_batch([array_merge($snapshot['queue'],['translated_text'=>$text,'status'=>'auto'])],$guard);
         if(!$saved || (int)$saved['inserted']!==1) {
             self::set_state($id,'failed',['error'=>'write_conflict']);

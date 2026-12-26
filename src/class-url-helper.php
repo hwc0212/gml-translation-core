@@ -34,16 +34,61 @@ class GML_URL_Helper {
         $paths = [];
         foreach ( $urls as $url ) {
             $path = self::internal_absolute_path( $url );
-            if ( $path !== null && $path !== '/' ) {
-                $paths[] = rawurldecode( rtrim( strtok( $path, '?#' ), '/' ) );
-            }
+            if ( $path === null ) continue;
+            $root = rtrim( strtok( $path, '?#' ), '/' );
+            // Plain permalinks put the REST route in a query on the homepage.
+            // Excluding that path would suppress every navigational URL.
+            if ( $root !== '' && $root !== self::get_home_path() ) $paths[] = rawurldecode( $root );
         }
         return array_values( array_unique( $paths ) );
     }
 
     /** Shared with the frontend script so file URLs keep their original bytes. */
     public static function navigation_file_pattern() {
-        return '\\.(?:avif|bmp|gif|ico|jpe?g|png|svg|tiff?|webp|pdf|zip|7z|gz|rar|tar|css|m?js|woff2?|ttf|otf|eot|mp[34]|m4a|mov|webm|ogg|wav|csv|xlsx?|docx?|pptx?)$';
+        return '\\.(?:avif|bmp|gif|ico|jpe?g|png|svg|tiff?|webp|pdf|zip|7z|gz|rar|tar|css|m?js|woff2?|ttf|otf|eot|mp[34]|m4a|mov|webm|ogg|wav|csv|xlsx?|docx?|pptx?|xml|txt|map|json|webmanifest)$';
+    }
+
+    /** Apply the same site, file and service boundaries to markup and redirects. */
+    public static function localize_navigation_url( $url, $prefix, $lang_pattern, array $excluded_paths ) {
+        // Path-relative URLs already resolve against the current language page.
+        // Leave ambiguous URL syntax intact instead of changing its destination.
+        if ( $url === '' || preg_match( '/[\x00-\x20\x7f\\\\]/', $url )
+            || preg_match( '#/(?:\.|%2e){1,2}(?:/|[?\#]|$)#i', $url ) ) {
+            return $url;
+        }
+        $is_absolute = preg_match( '#^https?://#i', $url ) || strpos( $url, '//' ) === 0;
+        if ( ! $is_absolute && $url[0] !== '/' ) return $url;
+
+        $path = $is_absolute ? self::internal_absolute_path( $url ) : $url;
+        if ( $path === null ) return $url;
+
+        $pathname = substr( $path, 0, strcspn( $path, '?#' ) );
+        $home_path = self::get_home_path();
+        if ( $home_path !== '' && $pathname !== $home_path && strpos( $pathname, $home_path . '/' ) !== 0 ) return $url;
+
+        // Configured content/upload locations can differ from wp-content.
+        $checked_path = rawurldecode( $pathname );
+        foreach ( $excluded_paths as $excluded ) {
+            if ( strcasecmp( $checked_path, $excluded ) === 0 || stripos( $checked_path, $excluded . '/' ) === 0 ) return $url;
+        }
+
+        $relative = rawurldecode( self::strip_home_path( $pathname ) );
+        if ( preg_match( '#^/(wp-admin|wp-login\.php|wp-json|wp-cron(?:\.php)?|wp-content|wp-includes)(/|$)#i', $relative )
+            || preg_match( '#^/(' . $lang_pattern . ')(/|$)#i', $relative )
+            || preg_match( '#(?:^|/)feed(?:/|$)#i', $relative )
+            || preg_match( '#' . self::navigation_file_pattern() . '#i', $relative ) ) {
+            return $url;
+        }
+        $query = wp_parse_url( $url, PHP_URL_QUERY );
+        $parameters = [];
+        if ( is_string( $query ) ) parse_str( $query, $parameters );
+        foreach ( array_keys( $parameters ) as $name ) {
+            if ( preg_match( '/^(wc-ajax|action|rest_route|feed)$/i', $name ) ) return $url;
+        }
+
+        // Carry the original query and fragment through without re-encoding.
+        $new_path = $prefix . ltrim( self::strip_home_path( $pathname ), '/' ) . substr( $path, strlen( $pathname ) );
+        return $is_absolute ? home_url( $new_path ) : self::to_root_relative_path( $new_path );
     }
 
     public static function get_home_path() {
