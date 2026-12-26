@@ -26,8 +26,16 @@ final class GML_Page_Readiness_Policy {
         $rejected = ! empty( $review['snapshot_matches'] ) && ( $review['decision'] ?? '' ) === 'rejected';
         $ready = $current && $critical === 0 && ! $rejected && $held === 0
             && ( $machine === 'complete' || ( $count_ready && $length_ready ) );
+        // Diagnostic subreasons do not participate in the publication decision.
+        $diagnostics = [];
+        if ( ! $current ) $diagnostics[] = 'inventory_not_current';
+        if ( (int) ( $coverage['source_unavailable_count'] ?? 0 ) > 0 ) $diagnostics[] = 'source_unavailable';
+        if ( (int) ( $coverage['unknown_count'] ?? 0 ) > 0 ) $diagnostics[] = 'source_length_unavailable';
+        if ( $current && $required > $resolved ) $diagnostics[] = 'translation_missing';
+        if ( $held ) $diagnostics[] = 'quality_hold';
+        if ( $critical ) $diagnostics[] = 'critical_missing';
         return [
-            'ready' => $ready, 'threshold' => $threshold,
+            'ready' => $ready, 'threshold' => $threshold, 'diagnostic_reasons' => $diagnostics,
             'required_count' => $required, 'translated_count' => $translated,
             'resolved_count'=>$resolved,'keep_source_count'=>$kept,'unresolved_count'=>$required-$resolved,
             'auto_count'=>(int)($coverage['auto_count']??$translated),'manual_count'=>(int)($coverage['manual_count']??0),
@@ -35,6 +43,8 @@ final class GML_Page_Readiness_Policy {
             'critical_unresolved_count'=>$critical,'critical_fields'=>empty($coverage['critical_fields'])?[]:explode(',',$coverage['critical_fields']),
             'percent' => $required ? floor( $translated * 1000 / $required ) / 10 : 0,
             'critical_missing_count' => $critical, 'held_count' => $held,
+            // Expose an existing measurement input; publication rules are unchanged.
+            'unknown_source_count' => isset( $coverage['unknown_count'] ) ? (int) $coverage['unknown_count'] : null,
             'source_bytes' => (int) ( $coverage['source_bytes'] ?? 0 ),
             'translated_bytes' => (int) ( $coverage['translated_bytes'] ?? 0 ),
             'resolved_bytes'=>(int)($coverage['resolved_bytes']??$coverage['translated_bytes']??0),
@@ -72,7 +82,8 @@ final class GML_Page_Readiness_Policy {
             $kept="(k.id IS NOT NULL AND (i.id IS NULL OR i.status IN ('auto','manual')))";
             $translated="(i.status IN ('auto','manual') AND NOT $kept)";
             $resolved="(i.status IN ('auto','manual') OR $kept)";
-            $bytes="COALESCE(LENGTH(i.source_text),LENGTH(q.source_text),k.source_bytes,0)";
+            $trusted_source = GML_Resource_Manifest_Store::source_text_sql();
+            $bytes="COALESCE(OCTET_LENGTH($trusted_source),k.source_bytes,0)";
             $rows = $wpdb->get_results( $wpdb->prepare(
                 "SELECT p.resource_id,p.lang,
                     SUM($bytes) AS source_bytes,
@@ -84,6 +95,7 @@ final class GML_Page_Readiness_Policy {
                     SUM(CASE WHEN i.status='manual' AND NOT $kept THEN 1 ELSE 0 END) AS manual_count,
                     SUM(CASE WHEN s.critical=1 AND NOT COALESCE($resolved,0) THEN 1 ELSE 0 END) AS critical_unresolved_count,
                     GROUP_CONCAT(DISTINCT CASE WHEN s.critical=1 AND NOT COALESCE($resolved,0) THEN s.context_type END) AS critical_fields,
+                    SUM(CASE WHEN ($trusted_source) IS NULL THEN 1 ELSE 0 END) AS source_unavailable_count,
                     SUM(CASE WHEN $bytes=0 THEN 1 ELSE 0 END) AS unknown_count,
                     SUM(CASE WHEN i.id IS NOT NULL AND i.status NOT IN ('auto','manual') THEN 1 ELSE 0 END) AS held_count
                  FROM ($plan) p INNER JOIN $relations s ON s.resource_id=p.resource_id AND s.manifest_generation=p.generation

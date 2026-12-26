@@ -1,0 +1,13 @@
+# Manual inventory edit fence — Core 0.9.39 local candidate
+
+A delayed readiness calculation can change the public render epoch after an editor opens a missing translation. That epoch also guarded manual snapshots, so even unchanged source, empty target and identical shared references could be refused. The local.9 isolated 151-item fixture reproduces a persisted FR summary136→142 with only the shared render epoch changing. This is not proof of the actor or exact failed branch in any production save.
+
+The existing epoch option now carries `render UUID|edit UUID|timestamp`. Ordinary source, Translation Memory, manifest and cache invalidations advance both UUIDs as before. Only the two existing readiness reconciliation call sites use `invalidate_resources(ids, true)`: they still rotate the public render UUID, record the same outbox, invalidate internal caches and wake the existing worker, while atomically retaining the current row's edit UUID in the upsert. No SELECT snapshot supplies the preserved UUID, so a concurrent source invalidation cannot be overwritten by an older edit fence.
+
+Manual inventory snapshots bind the edit UUID and retain source/revision, manifest/global generations, ordered shared-reference tuples, translation generations, target-empty checks and the repeated locking guard inside the missing-only transaction. Actual edits in another language still invalidate the shared manual form. Source-failure fallback invalidation and unreviewed create/delete ABA remain guarded; this does not exempt real mutations or auto retry.
+
+Legacy bare UUID and `UUID|timestamp` options use the render UUID as their initial edit fence. New and old cache readers still see the render UUID first and timestamp last. Existing exact-token acknowledgement preserves matching metadata. Malformed edit fences fail closed. No table, extra option row, queue, schema migration, provider request or indexing-policy change is introduced; only one UUID is added to the existing value. Old open forms fail closed across the snapshot shape change.
+
+Tests include derived-only refresh, real same/other-language writes, winner/ABA, source/shared-reference changes, cache-only source-failure fencing, legacy/acknowledgement, read/write errors, an independent writer between optimistic and locking checks, and an independent source invalidation immediately before the derived upsert. Installed-ZIP results belong to the candidate report; source-overlay prechecks are not final acceptance.
+
+This does not resolve the separate production body-digest mismatch. Proof fields, normalization, signatures and the cross-resource redirect consumer remain unchanged. No production save, retry, cache maintenance or protection release is authorized by this note.

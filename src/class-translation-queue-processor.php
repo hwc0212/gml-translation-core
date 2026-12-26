@@ -18,8 +18,11 @@ require_once __DIR__ . '/class-translation-text.php';
 require_once __DIR__ . '/class-atomic-option-lock.php';
 require_once __DIR__ . '/class-translation-activity.php';
 require_once __DIR__ . '/class-translation-budget.php';
+require_once __DIR__ . '/class-manual-publish.php';
 
 abstract class GML_Translation_Queue_Processor {
+
+    private $manual_publish_hashes = [];
 
     const TEXT_DOMAIN = 'gml-translate';
     const CRON_HOOK = 'gml_process_queue';
@@ -132,7 +135,7 @@ abstract class GML_Translation_Queue_Processor {
     private function request_guard() {
         // A long-lived worker must see another process's stop at the next batch boundary.
         foreach (['gml_translation_paused','gml_multilingual_enabled','gml_ai_translation_enabled',
-            'gml_languages',static::CIRCUIT_OPTION,static::BACKOFF_OPTION,static::SAMPLE_OPTION,
+            'gml_languages','gml_source_lang',static::CIRCUIT_OPTION,static::BACKOFF_OPTION,static::SAMPLE_OPTION,
             GML_Translation_Queue_Scope::NORMAL_OPTION,GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION,
             'gml_manual_translation_job'] as $key) wp_cache_delete($key,'options');
         wp_cache_delete('alloptions','options');
@@ -146,11 +149,12 @@ abstract class GML_Translation_Queue_Processor {
         if (!$this->slice_manual && GML_Manual_Translation::pending_id()) return 'manual_preemption';
         if ($this->slice_language !== '' && !in_array($this->slice_language,GML_Translation_Queue_Scope::enabled_languages(),true)) return 'language_disabled';
         if ($this->slice_scope !== '' && !hash_equals($this->slice_scope,$this->scope_fingerprint())) return 'scope_changed';
+        if ( $this->manual_publish_hashes && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) return 'manual_publish_protected';
         return '';
     }
 
     private function scope_fingerprint() {
-        return hash('sha256',serialize([GML_Translation_Queue_Scope::normal_languages(),static::sample_ids(),GML_Translation_Queue_Scope::sample_paused()]));
+        return hash('sha256',serialize([GML_Translation_Queue_Scope::current_source(),GML_Translation_Queue_Scope::normal_languages(),GML_Translation_Queue_Scope::sample_ids(),GML_Translation_Queue_Scope::sample_paused()]));
     }
 
     public function process_batch($trigger = 'cron') {
@@ -202,6 +206,7 @@ abstract class GML_Translation_Queue_Processor {
         $this->slice_manual=$manual_id;
         $this->slice_token='';
         $this->slice_language=''; $this->slice_scope='';
+        $this->manual_publish_hashes=[];
         $guard=$this->request_guard();
         if ($guard!=='') { $this->slice['exit_reason']=$guard; return; }
         if ($manual_id && !GML_Translation_State::multilingual_enabled()) return;
@@ -217,30 +222,64 @@ abstract class GML_Translation_Queue_Processor {
 
         global $wpdb;
         $queue_table = $wpdb->prefix . 'gml_queue';
-        $sample_ids  = $manual_id ? [] : static::sample_ids();
-        $this->slice['sample']=(bool)$sample_ids;
-        if ( ! $manual_id && get_option( static::SAMPLE_OPTION, [] ) && ! $sample_ids ) return;
-        if ( ! $manual_id && ! GML_Translation_Queue_Scope::has_work_scope() ) {
-            static::unschedule_cron();
-            return;
-        }
         $lock_token  = static::acquire_process_lock();
         if ( $lock_token === '' ) {
             $this->slice['exit_reason']='locked';
             return;
         }
         $this->slice_token=$lock_token;
+        $manual_state_verified = false;
         register_shutdown_function( [ static::class, 'release_process_lock' ], $lock_token );
 
         try {
+            // A manual request can be accepted after the initial guard but before
+            // this lease. Do not complete its row as ordinary cached-TM work.
+            $pending = GML_Manual_Translation::leased_request( $job );
+            if ( is_wp_error( $pending ) ) { $this->slice['exit_reason'] = 'manual_state_unavailable'; return; }
+            if ( $pending !== $manual_id ) { $this->slice['exit_reason'] = 'manual_preemption'; return; }
+            $guard = $this->request_guard();
+            if ( $guard !== '' ) { $this->slice['exit_reason'] = $guard; return; }
+            // The administrator may have registered a paused retry after the
+            // initial guard. Rebuild all scopes from the post-lease options.
+            $sample_ids = $manual_id ? [] : GML_Translation_Queue_Scope::sample_ids();
+            $this->slice['sample'] = (bool) $sample_ids;
+            if ( ! $manual_id && ( ! GML_Translation_Queue_Scope::sample_options_current() || ( get_option( static::SAMPLE_OPTION, [] ) && ! $sample_ids ) ) ) {
+                $this->slice['exit_reason'] = 'sample_read_failed';
+                return;
+            }
+            // Validate the whole retained sample, including older builds' source pairs.
+            // A bad member must not authorize the rest, or affect separate ordinary work.
+            $sample = $sample_ids ? GML_Translation_Queue_Scope::sample_status() : [];
+            $sample_active = $sample && $sample['valid'] && ! $sample['paused'];
+            if ( ! $manual_id && ! $sample_active && ! GML_Translation_Queue_Scope::normal_languages() ) {
+                if ( $sample && $sample['reason'] === 'read_failed' ) {
+                    $this->slice['exit_reason'] = 'sample_read_failed';
+                    return;
+                }
+                static::unschedule_cron();
+                return;
+            }
+            $this->slice_scope = $this->scope_fingerprint();
+            $manual_state_verified = true;
             // Only the current lease owner may recover work left by a crashed worker.
-            if ( ! static::recover_processing_rows( $lock_token, $wpdb, $queue_table ) ) return;
+            if ( ! static::recover_processing_rows( $lock_token, $wpdb, $queue_table ) ) {
+                $this->slice['exit_reason'] = 'queue_recovery_failed';
+                return;
+            }
             if ( $manual_id ) {
                 $snapshot=GML_Manual_Translation::snapshot($manual_id);
-                $job=GML_Manual_Translation::job();
-                if (!$snapshot || !hash_equals((string)($job['snapshot']??''),GML_Manual_Translation::token($snapshot))
+                if (!$snapshot || !GML_Translation_Queue_Scope::matches_source( $snapshot['queue'] )
+                    || !hash_equals((string)($job['snapshot']??''),GML_Manual_Translation::token($snapshot))
                     || !in_array($snapshot['queue']['target_lang'],GML_Language_Utils::enabled_local_target_codes(),true)) {
-                    GML_Manual_Translation::set_state($manual_id,'failed',['error'=>'source_conflict']);
+                    $this->slice['exit_reason'] = GML_Manual_Translation::retire_request( $job, 'source_conflict' )
+                        ? 'source_conflict' : 'manual_state_unavailable';
+                    return;
+                }
+                if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ] ) ) {
+                    // A legacy/racing explicit job must not wait on protection that it
+                    // prevents the administrator from finishing. Keep its queue row intact.
+                    GML_Manual_Translation::set_state( $manual_id, 'failed', [ 'error' => 'manual_publish_protected' ] );
+                    $this->slice['exit_reason'] = 'manual_publish_protected';
                     return;
                 }
             }
@@ -258,13 +297,21 @@ abstract class GML_Translation_Queue_Processor {
                 if ( $current_scope !== '' ) $normal_sql .= ' AND ' . $current_scope;
                 $scopes[] = '(' . $normal_sql . ')';
             }
-            if ( $sample_ids && ! GML_Translation_Queue_Scope::sample_paused() && $enabled_languages ) {
+            if ( $sample_active && $enabled_languages && $sample['unfinished'] ) {
                 $placeholders = implode( ',', array_fill( 0, count( $enabled_languages ), '%s' ) );
-                $scopes[] = '(' . $wpdb->prepare( "target_lang IN ($placeholders)", $enabled_languages ) . ' AND id IN (' . implode( ',', $sample_ids ) . '))';
+                $scopes[] = '(' . $wpdb->prepare( "target_lang IN ($placeholders)", $enabled_languages ) . ' AND id IN (' . implode( ',', $sample['unfinished'] ) . '))';
             }
             if ( $manual_id ) $scopes = [ 'id=' . (int)$manual_id ];
-            if ( ! $scopes ) return;
-            $scope_sql = ' AND (' . implode( ' OR ', $scopes ) . ')';
+            if ( ! $scopes ) {
+                if ( $sample_active ) $this->finish_sample_if_empty( $wpdb, $queue_table, $sample_ids );
+                return;
+            }
+            $current_source = GML_Translation_Queue_Scope::current_source();
+            if ( $current_source === '' ) { $this->slice['exit_reason'] = 'source_unavailable'; return; }
+            // While inventory rebuilds, old queue rows may still be present.
+            // Leave them intact, including any explicitly limited sample scope.
+            $scope_sql = $wpdb->prepare( ' AND q.source_lang=%s AND q.target_lang<>q.source_lang', $current_source )
+                . ' AND (' . implode( ' OR ', $scopes ) . ')' . GML_Manual_Publish::exclusion_sql( 'q' );
             $limit      = (int) static::BATCH_SIZE;
             $query      = "SELECT q.* FROM $queue_table q
                  WHERE status = 'pending' AND attempts < 3
@@ -276,8 +323,16 @@ abstract class GML_Translation_Queue_Processor {
             $items = $last_lang !== ''
                 ? $wpdb->get_results( $query . $wpdb->prepare( ' AND target_lang > %s', $last_lang ) . $order )
                 : [];
+            if ( $last_lang !== '' && $wpdb->last_error !== '' ) {
+                $this->slice['exit_reason'] = 'queue_read_failed';
+                return;
+            }
             if ( ! $items ) {
                 $items = $wpdb->get_results( $query . $order );
+                if ( $wpdb->last_error !== '' ) {
+                    $this->slice['exit_reason'] = 'queue_read_failed';
+                    return;
+                }
             }
             $this->slice['raw_selected']=count((array)$items);
             if ( class_exists('GML_Page_Work_Scheduler') && ! $sample_ids && ! $manual_id ) {
@@ -288,16 +343,13 @@ abstract class GML_Translation_Queue_Processor {
 
             if ( empty( $items ) ) {
                 $this->slice['exit_reason']='no_runnable_work';
-                if ( $sample_ids && ! (int) $wpdb->get_var( "SELECT COUNT(*) FROM $queue_table WHERE status IN ('pending','processing') AND attempts < 3 AND id IN (" . implode( ',', $sample_ids ) . ')' ) ) {
-                    static::complete_sample_mode();
-                }
+                if ( $sample && $sample['valid'] ) $this->finish_sample_if_empty( $wpdb, $queue_table, $sample_ids );
                 return;
             }
 
             // Contexts remain separate; the outer run may continue with the next group.
             $first      = reset( $items );
             $this->slice_language=$first->target_lang;
-            $this->slice_scope=$this->scope_fingerprint();
             $first_type = static::api_type( $first->context_type ?? '' );
             $items      = array_values( array_filter( $items, static function( $item ) use ( $first, $first_type ) {
                 return $item->source_lang === $first->source_lang && $item->target_lang === $first->target_lang
@@ -339,7 +391,16 @@ abstract class GML_Translation_Queue_Processor {
                 return;
             }
             if ( ! static::renew_process_lock( $lock_token ) ) return;
-            $wpdb->query( "UPDATE $queue_table SET status = 'processing' WHERE id IN (" . implode( ',', $ids ) . ')' );
+            // Selection alone does not authorize a provider call. A competing
+            // state change or a failed write must not be treated as a claim.
+            $claimed = $wpdb->query( "UPDATE $queue_table SET status = 'processing' WHERE status = 'pending' AND attempts < 3 AND id IN (" . implode( ',', $ids ) . ')' );
+            if ( $claimed !== count( $ids ) ) {
+                if ( $claimed > 0 && static::renew_process_lock( $lock_token ) ) {
+                    $this->release_processing_items( $wpdb, $queue_table, $ids );
+                }
+                $this->slice['exit_reason'] = 'queue_claim_failed';
+                return;
+            }
 
             $api        = $this->create_api();
             if ($manual_id) GML_Manual_Translation::set_state($manual_id,'generating');
@@ -348,8 +409,18 @@ abstract class GML_Translation_Queue_Processor {
             $saved      = false;
             $api_items  = [];
             foreach ( $items as $item ) {
+                // Match the same identity required by insert_missing_batch before spending.
+                if ( trim( (string) $item->source_text ) === '' || ! hash_equals( md5( $item->source_text ), (string) $item->source_hash ) ) {
+                    $this->fail_or_retry_item( $wpdb, $queue_table, $item, 'Queue source does not match its identity. Review the source inventory.', [ 'code' => 'source_mismatch' ] );
+                    continue;
+                }
                 // Recheck TM before spending: legacy duplicate Queue rows may outlive a successful write.
                 $existing=$wpdb->get_row($wpdb->prepare("SELECT status FROM {$wpdb->prefix}gml_index WHERE source_hash=%s AND source_lang=%s AND target_lang=%s",$item->source_hash,$item->source_lang,$item->target_lang));
+                if ( $wpdb->last_error !== '' ) {
+                    if ( static::renew_process_lock( $lock_token ) ) $this->release_processing_items( $wpdb, $queue_table, $ids );
+                    $this->slice['exit_reason'] = 'translation_memory_read_failed';
+                    return;
+                }
                 if (!$manual_id && $existing) {
                     if (in_array($existing->status,['auto','manual'],true)) {
                         $wpdb->update($queue_table,['status'=>'completed','processed_at'=>current_time('mysql')],['id'=>(int)$item->id]);
@@ -378,12 +449,16 @@ abstract class GML_Translation_Queue_Processor {
                     static::clear_backoff();
                     static::invalidate_translation_state();
                 }
-                if ( $sample_ids && ! (int) $wpdb->get_var( "SELECT COUNT(*) FROM $queue_table WHERE status IN ('pending','processing') AND attempts < 3 AND id IN (" . implode( ',', $sample_ids ) . ')' ) ) {
-                    static::complete_sample_mode();
-                }
+                if ( $sample && $sample['valid'] ) $this->finish_sample_if_empty( $wpdb, $queue_table, $sample_ids );
                 return;
             }
 
+            $this->manual_publish_hashes = array_map( static function( $item ) { return $item->source_hash; }, $items );
+            if ( GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) {
+                $this->release_processing_items( $wpdb, $queue_table, $ids );
+                $this->slice['exit_reason'] = 'manual_publish_protected';
+                return;
+            }
             $texts      = array_map( static function( $item ) { return (string) $item->source_text; }, $items );
             $source     = (string) $first->source_lang;
             $target     = (string) $first->target_lang;
@@ -428,8 +503,8 @@ abstract class GML_Translation_Queue_Processor {
                     return;
                 }
                 if ( static::is_provider_wide_failure( $exception->getMessage(), $api ) ) {
-                    if ( $sample_ids ) {
-                        $this->restore_sample_as_failed( $wpdb, $queue_table, $sample_ids, $exception->getMessage() );
+                    if ( $sample_active && array_intersect( $ids, $sample_ids ) ) {
+                        $this->restore_sample_as_failed( $wpdb, $queue_table, array_intersect( $ids, $sample_ids ), $exception->getMessage() );
                     }
                     $this->release_processing_items( $wpdb, $queue_table, $ids );
                     static::open_circuit( $exception->getMessage(), [
@@ -470,7 +545,9 @@ abstract class GML_Translation_Queue_Processor {
                             return;
                         }
                         if ( static::is_provider_wide_failure( $single_exception->getMessage(), $api ) ) {
-                            if ( $sample_ids ) $this->restore_sample_as_failed( $wpdb, $queue_table, $sample_ids, $single_exception->getMessage() );
+                            if ( $sample_active && in_array( (int) $item->id, $sample_ids, true ) ) {
+                                $this->restore_sample_as_failed( $wpdb, $queue_table, [ (int) $item->id ], $single_exception->getMessage() );
+                            }
                             $this->release_processing_items( $wpdb, $queue_table, $ids );
                             static::open_circuit( $single_exception->getMessage(), [
                                 'engine' => method_exists( $api, 'get_engine' ) ? $api->get_engine() : '',
@@ -504,18 +581,10 @@ abstract class GML_Translation_Queue_Processor {
                 static::invalidate_translation_state();
             }
 
-            if ( $sample_ids ) {
-                $remaining = (int) $wpdb->get_var(
-                    "SELECT COUNT(*) FROM $queue_table
-                     WHERE status IN ('pending','processing') AND attempts < 3
-                     AND id IN (" . implode( ',', $sample_ids ) . ')'
-                );
-                if ( $remaining === 0 ) {
-                    static::complete_sample_mode();
-                }
-            }
+            if ( $sample && $sample['valid'] ) $this->finish_sample_if_empty( $wpdb, $queue_table, $sample_ids );
         } finally {
-            if ($manual_id && GML_Manual_Translation::pending_id()===$manual_id) {
+            if ($manual_id && $manual_state_verified && GML_Atomic_Option_Lock::is_owner( static::LOCK_OPTION, $lock_token )
+                && GML_Manual_Translation::pending_id()===$manual_id) {
                 $row=$wpdb->get_row($wpdb->prepare("SELECT status,error_message FROM $queue_table WHERE id=%d",$manual_id));
                 $terminal=$row && $row->status==='failed';
                 GML_Manual_Translation::set_state($manual_id,$terminal?'failed':'waiting',['error'=>$row->error_message??'']);
@@ -558,13 +627,6 @@ abstract class GML_Translation_Queue_Processor {
         return 'text';
     }
 
-    private static function sample_ids() {
-        $raw = (array) get_option( static::SAMPLE_OPTION, [] );
-        if ( count( $raw ) > static::RETRY_LIMIT ) return [];
-        $ids = array_values( array_unique( array_filter( array_map( 'intval', $raw ), static function( $id ) { return $id > 0; } ) ) );
-        return count( $ids ) === count( $raw ) ? $ids : [];
-    }
-
     protected static function acquire_process_lock() {
         return GML_Atomic_Option_Lock::acquire( static::LOCK_OPTION, static::LOCK_TTL );
     }
@@ -579,8 +641,21 @@ abstract class GML_Translation_Queue_Processor {
 
     protected static function recover_processing_rows( $token, $wpdb, $table ) {
         if ( ! static::renew_process_lock( $token ) ) return false;
-        $wpdb->query( "UPDATE $table SET status = 'pending' WHERE status = 'processing'" );
-        return true;
+        return false !== $wpdb->query( "UPDATE $table SET status = 'pending' WHERE status = 'processing'" );
+    }
+
+    private function finish_sample_if_empty( $wpdb, $table, array $ids ) {
+        $remaining = $wpdb->get_var( "SELECT COUNT(*) FROM $table WHERE status IN ('pending','processing') AND attempts < 3 AND id IN (" . implode( ',', $ids ) . ')' );
+        if ( $wpdb->last_error !== '' || $remaining === null ) {
+            $this->slice['exit_reason'] = 'sample_read_failed';
+        } elseif ( (int) $remaining === 0 ) {
+            // A slow count may outlive this lease. Never clear a successor's sample.
+            if ( ! static::renew_process_lock( $this->slice_token ) || GML_Translation_Queue_Scope::sample_ids() !== $ids || ! GML_Translation_Queue_Scope::sample_options_current() ) {
+                $this->slice['exit_reason'] = 'sample_changed';
+                return;
+            }
+            if ( ! GML_Translation_Queue_Scope::finish_sample() ) $this->slice['exit_reason'] = 'sample_write_failed';
+        }
     }
 
     private function release_processing_items( $wpdb, $table, array $ids ) {
@@ -611,9 +686,15 @@ abstract class GML_Translation_Queue_Processor {
             return false;
         }
         try {
-            $manual = class_exists('GML_Manual_Translation') && GML_Manual_Translation::pending_id()===(int)$item->id;
-            if ($manual) {
-                $saved = GML_Manual_Translation::accept_result($item,$translated);
+            // The dispatch mode is fixed before I/O. An expired explicit request
+            // must never be treated as permission for an ordinary automatic write.
+            $manual = $this->slice_manual > 0;
+            if ( $manual ) {
+                $saved = $this->slice_manual === (int) $item->id && GML_Manual_Translation::accept_result( $item, $translated, $candidate_only );
+                if ( ! $saved ) {
+                    $this->fail_or_retry_item( $wpdb, $table, $item, 'Explicit request expired, changed or could not be saved. Review before retrying.', [ 'code'=>'manual_conflict' ] );
+                    return false;
+                }
             } else {
                 $ledger = GML_Translation_Memory::insert_missing_batch([[
                     'source_hash'=>$item->source_hash,'source_text'=>$item->source_text,
@@ -629,10 +710,7 @@ abstract class GML_Translation_Queue_Processor {
             if ( $saved !== true ) {
                 throw new RuntimeException( 'Translation index write failed' );
             }
-            if ($manual && (GML_Manual_Translation::job()['state']??'')==='candidate') {
-                $wpdb->update($table,['status'=>'failed','attempts'=>3,'error_message'=>'[candidate_ready] Candidate requires explicit review.','processed_at'=>current_time('mysql')],['id'=>(int)$item->id]);
-                return true;
-            }
+            if ( $manual && $candidate_only ) return true;
             // Count committed TM changes even if the subsequent queue write fails.
             $this->slice['saved']+=(int)($manual ? 1 : ($ledger['inserted']??0));
             $this->slice['skipped']+=(int)($manual ? 0 : ($ledger['skipped']??0));
@@ -657,7 +735,7 @@ abstract class GML_Translation_Queue_Processor {
 
     private function fail_or_retry_item( $wpdb, $table, $item, $message, array $error = [] ) {
         $attempts = (int) $item->attempts + 1;
-        $terminal=in_array($error['code']??'',['output_limit','protected_term','quality_hold','format_integrity','translation_contamination'],true);
+        $terminal=in_array($error['code']??'',['source_mismatch','manual_conflict','output_limit','protected_term','quality_hold','format_integrity','translation_contamination'],true);
         $updated = $wpdb->update( $table, [
             'status'        => $attempts >= 3 || $terminal ? 'failed' : 'pending',
             'attempts'      => $attempts,
@@ -709,42 +787,61 @@ abstract class GML_Translation_Queue_Processor {
         ) );
     }
 
-    public static function retry_failed( $lang = '', $limit = null ) {
-        if ( static::circuit_is_open() || $lang === '' || get_option( static::SAMPLE_OPTION, [] ) || ! in_array( $lang, GML_Translation_Queue_Scope::enabled_languages(), true ) ) {
-            return 0;
+    public static function retry_failed( $lang = '', $limit = null, &$snapshot = null ) {
+        $snapshot = '';
+        if ( $lang === '' ) return 0;
+        $token = static::acquire_process_lock();
+        if ( ! $token ) return 0;
+        try {
+            global $wpdb;
+            // The worker and competing retry requests must see one paused sample
+            // before any failed row becomes available for processing.
+            foreach ( [ static::SAMPLE_OPTION, static::CIRCUIT_OPTION, GML_Translation_Queue_Scope::NORMAL_OPTION,
+                GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION, 'gml_translation_paused', 'gml_source_lang', 'gml_languages' ] as $key ) {
+                wp_cache_delete( $key, 'options' );
+            }
+            wp_cache_delete( 'alloptions', 'options' );
+            wp_cache_delete( 'notoptions', 'options' );
+            $source = GML_Translation_Queue_Scope::current_source();
+            if ( $source === '' || $source === $lang || static::circuit_is_open() || get_option( static::SAMPLE_OPTION, [] )
+                || ! GML_Translation_Queue_Scope::sample_options_current() || ! in_array( $lang, GML_Translation_Queue_Scope::enabled_languages(), true ) ) return 0;
+
+            $table = $wpdb->prefix . 'gml_queue';
+            // A candidate awaiting review has a valid TM row by design. Never
+            // reconcile it away or retry it as an ordinary translation failure.
+            $pair = $wpdb->prepare( "q.source_lang=%s AND q.target_lang=%s AND q.source_lang<>q.target_lang
+                AND LOCATE('[candidate_ready]',COALESCE(q.error_message,''))<>1", $source, $lang );
+            if ( false === static::reconcile_resolved_failures( $pair ) ) return 0;
+            $limit = max( 1, min( static::RETRY_LIMIT, null === $limit ? static::RETRY_LIMIT : (int) $limit ) );
+            $scope = class_exists( 'GML_Translation_Readiness' ) ? GML_Translation_Readiness::current_queue_scope_sql( 'q' ) : '';
+            $scope = ( $scope !== '' ? ' AND ' . $scope : '' ) . GML_Manual_Publish::exclusion_sql( 'q' );
+            $ids = $wpdb->get_col( "SELECT q.id FROM $table q WHERE q.status='failed' AND $pair$scope
+                ORDER BY priority DESC, created_at ASC, id ASC LIMIT $limit" );
+            if ( $wpdb->last_error !== '' || ! $ids || ! static::renew_process_lock( $token ) ) return 0;
+            $ids = array_map( 'intval', $ids );
+
+            $normal = (int) ( ! get_option( 'gml_translation_paused', false ) && GML_Translation_Queue_Scope::normal_enabled() );
+            update_option( GML_Translation_Queue_Scope::NORMAL_OPTION, $normal, false );
+            update_option( GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION, 1, false );
+            if ( (int) get_option( GML_Translation_Queue_Scope::NORMAL_OPTION, -1 ) !== $normal
+                || ! get_option( GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION, false ) ) return 0;
+            update_option( static::SAMPLE_OPTION, $ids, false );
+            if ( GML_Translation_Queue_Scope::sample_ids() !== $ids || ! GML_Translation_Queue_Scope::sample_options_current() || ! static::renew_process_lock( $token ) ) return 0;
+
+            $updated = $wpdb->query( "UPDATE $table q SET status='pending', attempts=0, error_message=NULL
+                WHERE q.status='failed' AND $pair AND q.id IN (" . implode( ',', $ids ) . ')' );
+            if ( ! $updated ) {
+                if ( static::renew_process_lock( $token ) ) delete_option( static::SAMPLE_OPTION );
+                return 0;
+            }
+            static::clear_readiness_cache();
+            $registered = GML_Translation_Queue_Scope::sample_status();
+            if ( ! $registered['valid'] || $registered['remaining'] !== (int) $updated ) return 0;
+            $snapshot = $registered['snapshot'];
+            return (int) $updated;
+        } finally {
+            static::release_process_lock( $token );
         }
-        global $wpdb;
-        $table = $wpdb->prefix . 'gml_queue';
-        static::reconcile_resolved_failures( $lang );
-        $limit = max( 1, min( static::RETRY_LIMIT, null === $limit ? static::RETRY_LIMIT : (int) $limit ) );
-        $current_scope = class_exists( 'GML_Translation_Readiness' )
-            ? GML_Translation_Readiness::current_queue_scope_sql( 'q' )
-            : '';
-        $current_scope = $current_scope !== '' ? ' AND ' . $current_scope : '';
-        $ids   = $wpdb->get_col( $wpdb->prepare(
-            "SELECT q.id FROM $table q WHERE q.status = 'failed' AND q.target_lang = %s$current_scope
-             ORDER BY priority DESC, created_at ASC LIMIT %d",
-            sanitize_key( $lang ),
-            $limit
-        ) );
-        $ids = array_values( array_filter( array_map( 'intval', (array) $ids ) ) );
-        if ( ! $ids ) return 0;
-
-        $updated = $wpdb->query(
-            "UPDATE $table SET status = 'pending', attempts = 0, error_message = NULL
-             WHERE status = 'failed' AND id IN (" . implode( ',', $ids ) . ')'
-        );
-        if ( ! $updated ) return 0;
-
-        update_option( GML_Translation_Queue_Scope::NORMAL_OPTION, (int) ( ! get_option( 'gml_translation_paused', false ) && GML_Translation_Queue_Scope::normal_enabled() ), false );
-        update_option( GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION, 1, false );
-        update_option( static::SAMPLE_OPTION, $ids, false );
-        static::clear_readiness_cache();
-        return (int) $updated;
-    }
-
-    private static function complete_sample_mode() {
-        GML_Translation_Queue_Scope::finish_sample();
     }
 
     public static function circuit_is_open() {
@@ -989,12 +1086,11 @@ abstract class GML_Translation_Queue_Processor {
         static::clear_readiness_cache();
     }
 
-    private static function reconcile_resolved_failures( $lang ) {
+    private static function reconcile_resolved_failures( $where ) {
         global $wpdb;
         $queue = $wpdb->prefix . 'gml_queue';
         $index = $wpdb->prefix . 'gml_index';
-        $where = $wpdb->prepare( 'q.target_lang=%s', sanitize_key( $lang ) );
-        $updated = (int) $wpdb->query(
+        $updated = $wpdb->query(
             "UPDATE $queue q INNER JOIN $index i
              ON i.source_hash=q.source_hash AND i.source_lang=q.source_lang AND i.target_lang=q.target_lang
              SET q.status='completed', q.error_message=NULL, q.processed_at=NOW()

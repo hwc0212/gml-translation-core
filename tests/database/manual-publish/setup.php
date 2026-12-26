@@ -1,0 +1,14 @@
+<?php
+delete_option(GML_Manual_Publish::OPTION);
+$tm=$wpdb->prefix.'gml_index';$q=$wpdb->prefix.'gml_queue';
+foreach(['gml_resource_strings','gml_resource_readiness','gml_resource_reviews','gml_resource_review_audit','gml_resource_translation_versions','gml_resource_item_resolutions','gml_resource_manifests','gml_queue','gml_index'] as $suffix){$table=$wpdb->prefix.$suffix;if($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s',$table)))$wpdb->query("DELETE FROM $table");}
+foreach(get_posts(['post_type'=>'page','post_status'=>'any','numberposts'=>-1]) as $post)wp_delete_post($post->ID,true);
+foreach([GML_Queue_Processor::CIRCUIT_OPTION,GML_Queue_Processor::BACKOFF_OPTION,GML_Queue_Processor::LOCK_OPTION,GML_Queue_Processor::SAMPLE_OPTION,GML_Manual_Translation::JOB,GML_Page_Work_Scheduler::WINDOW,GML_Content_Crawler::DIRTY_POSTS_OPTION,GML_Resource_Manifest_Manager::DIRTY_OPTION] as $o)delete_option($o);
+update_option('blog_public',1);update_option('permalink_structure','/%postname%/');$wp_rewrite->init();
+$base_body='<p>'.OLD_SOURCE.'</p><img src="/image-old.jpg" alt="Known fixture image"><p><a href="/kit-choice/">Known kit choices</a> <a href="/kit-overview/">Known kit overview</a> <a href="/power-overview/">Known power overview</a> <a href="/quote/">Known RFQ link</a></p>';
+$id=wp_insert_post(['post_type'=>'page','post_status'=>'publish','post_title'=>'Synthetic publishing target','post_name'=>'publishing-target','post_content'=>$base_body]);
+$control=wp_insert_post(['post_type'=>'page','post_status'=>'publish','post_title'=>'Unrelated background target','post_name'=>'unrelated-target','post_content'=>'<p>'.CONTROL_SOURCE.'</p>']);
+foreach([$id,$control] as $pid){$r=GML_Resource_Identity::for_post($pid);$nodes=nodes_path($pid);foreach($nodes as $node)foreach(['es','de','ru','fr'] as $lang){if($pid===$control&&$node['text']===CONTROL_SOURCE)continue;GML_Translation_Memory::insert_missing_batch([['source_hash'=>$node['hash'],'source_text'=>$node['text'],'source_lang'=>'en','target_lang'=>$lang,'context_type'=>$node['context_type'],'translated_text'=>strtoupper($lang).' fixture '.$node['text'],'status'=>'manual']]);}check_path(GML_Resource_Manifest_Store::save_complete($r,$nodes)===true,'fixture manifest is current');recalc_path($pid);}
+update_option(GML_Content_Crawler::DIRTY_POSTS_OPTION,[]);$flags=flags_path();$stored_flags=flags_storage_path();$old_resource=GML_Resource_Identity::for_post($id);$old_nodes=nodes_path($id);$generation_before=GML_Page_Cache::generation();
+check_path(GML_Translation_State::work_enabled()&&GML_Translation_Queue_Scope::normal_languages()===['es','de','ru','fr'],'global AI and all four ordinary languages remain enabled');
+check_path(array_reduce(statuses_path($id),static function($ok,$s){return $ok&&$s['public'];},true),'initial target has complete public translations in all four languages');

@@ -25,7 +25,7 @@ class GML_Translation_Error {
         $transient     = [ 'network_error', 'timeout', 'rate_limited', 'provider_unavailable' ];
         $content       = [ 'content_blocked', 'protected_term', 'empty_result', 'translation_contamination' ];
         $response      = [ 'invalid_json', 'empty_response', 'incomplete_response', 'output_limit', 'response_too_large' ];
-        $local         = [ 'local_save_failed', 'source_too_large' ];
+        $local         = [ 'local_save_failed', 'source_too_large', 'source_mismatch', 'manual_conflict' ];
         if ( in_array( $code, $configuration, true ) ) $category = 'configuration';
         elseif ( in_array( $code, $transient, true ) ) $category = 'transient';
         elseif ( in_array( $code, $content, true ) ) $category = 'content';
@@ -103,6 +103,8 @@ class GML_Translation_Error {
             'empty_result' => 'Empty translation result', 'protected_term' => 'Protected term changed or removed',
             'translation_contamination' => 'Translation contains unsupported output instructions',
             'local_save_failed' => 'Local translation save failed', 'source_too_large' => 'Source segment exceeds the size limit',
+            'source_mismatch' => 'Queue source and stored identity disagree',
+            'manual_conflict' => 'Explicit request expired, changed or could not be saved. Review before retrying.',
             'invalid_json' => 'Invalid provider response',
             'provider_not_configured' => 'AI provider is not configured', 'unsafe_endpoint' => 'Provider endpoint is not allowed',
             'encode_error' => 'Translation request could not be encoded', 'request_too_large' => 'Translation request exceeds the safety limit',

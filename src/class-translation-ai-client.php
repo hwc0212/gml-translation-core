@@ -29,6 +29,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
 	const MAX_PROMPT_BYTES  = 262144;
 	const MAX_OUTPUT_BYTES  = 60000;
 
+    private $manual_publish_hashes = [];
     private $engine;
     private $api_key;
     private $credential_error;
@@ -113,6 +114,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
 			return [ 'ok' => false, 'text' => '', 'error' => $this->last_error ];
 		}
 
+        if ( $this->manual_publish_hashes && class_exists( 'GML_Manual_Publish' ) && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) throw new GML_Translation_Worker_Yield( 'manual_publish_protected' );
         GML_Translation_Budget::reserve_worker_request(strlen($system)+strlen($prompt), (int)($request['max_tokens']??4096));
         try {
             $response = $this->call_api(
@@ -207,6 +209,8 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
             throw new InvalidArgumentException( 'Translation batch exceeds the 30-item safety limit.' );
         }
         $texts       = array_values( array_map( 'strval', $texts ) );
+        $protected_hashes = array_map( 'md5', $texts );
+        if ( class_exists( 'GML_Manual_Publish' ) && GML_Manual_Publish::blocked_hashes( $protected_hashes ) ) throw new GML_Translation_Worker_Yield( 'manual_publish_protected' );
         $unique      = [];
         $unique_map  = [];
         $positions   = [];
@@ -222,6 +226,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
         if ( strlen( implode( "\n", $unique ) ) > self::MAX_PROMPT_BYTES - 256 ) {
             $this->translation_failure( 'request_too_large', 'Translation source exceeds the request safety limit.' );
         }
+        $this->manual_publish_hashes = $protected_hashes;
         $this->request_metrics = [];
         $this->recovery_started = false;
         $this->translation_deadline = microtime( true ) + GML_Translation_Budget::MAX_SECONDS;
@@ -231,7 +236,8 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
             $translated = $this->translate_group( $unique, $source_lang, $target_lang, $type, $remaining_calls, $remaining_tokens );
         } catch ( Throwable $exception ) {
             if ($exception instanceof GML_Translation_Worker_Yield) throw $exception;
-            if (($this->last_error['code']??'')==='protected_term' && isset($this->last_error['diagnostic']['source_hash'])) {
+            if ( in_array( $this->last_error['code'] ?? '', [ 'protected_term', 'translation_contamination' ], true )
+                && isset( $this->last_error['diagnostic']['source_hash'] ) ) {
                 // Recovery halves and deduplication use local indexes; report the original input identity.
                 $index=array_search($this->last_error['diagnostic']['source_hash'],array_map('md5',$texts),true);
                 if ($index!==false) $this->last_error['item_index']=$index;
@@ -244,6 +250,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
             throw $exception;
         } finally {
             $this->translation_deadline = 0;
+            $this->manual_publish_hashes = [];
         }
         return array_map( static function( $position ) use ( $translated ) {
             return $translated[ $position ];
@@ -271,8 +278,10 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
                     try { $this->check_translation_quality($texts[$index],$text); }
                     catch (Throwable $error) {
                         $this->last_error['item_index']=$index;
+                        if ( in_array( $this->last_error['code'] ?? '', [ 'protected_term', 'translation_contamination' ], true ) ) {
+                            $this->last_error['diagnostic']['source_hash'] = md5( $texts[$index] );
+                        }
                         if (($this->last_error['code']??'')==='protected_term') {
-                            $this->last_error['diagnostic']['source_hash']=md5($texts[$index]);
                             $this->last_error['diagnostic']['candidate']=$text;
                         }
                         throw $error;
@@ -327,6 +336,16 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
     }
 
     private function check_translation_quality( $source, $target ) {
+        // Also applies to single-item retries after a rejected numbered batch.
+        // Preserve real references in the source, including a leading [1].
+        if ( 1 !== preg_match( '/[^\s\p{Z}\p{Cf}]/u', $target ) ) {
+            $this->translation_failure( 'incomplete_response', 'Translation contains no visible text.' );
+        }
+        preg_match_all( '/\[[0-9]+\]/', $target, $target_ids );
+        preg_match_all( '/\[[0-9]+\]/', $source, $source_ids );
+        if ( $target_ids[0] !== $source_ids[0] ) {
+            $this->translation_failure( 'incomplete_response', 'Translation added, changed or omitted numbered references.' );
+        }
         // Numeric percentages in prose are not printf's space-sign flag ("95% or").
         // Keep %% and adjacent directives such as 5%s in the format-argument check.
         $percentages = static function( $text ) {
@@ -530,21 +549,23 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
     }
 
     private function parse_batch_output( $output, $expected_count ) {
-        $results = [];
-        if ( ! preg_match( '/^\[1\]\s/', trim( (string) $output ) ) ) $this->translation_failure( 'incomplete_response', 'Batch output has an unexpected preamble or item order.' );
-        if ( preg_match_all( '/\[(\d+)\]\s*(.+?)(?=\n\[\d+\]\s*|$)/s', trim( (string) $output ), $matches, PREG_SET_ORDER ) ) {
-            foreach ( $matches as $match ) {
-                $index = (int) $match[1];
-                if ( $index < 1 || $index > $expected_count || isset( $results[$index] ) ) $this->translation_failure( 'incomplete_response', 'Batch output contains duplicate or unexpected item identifiers.' );
-                $results[ $index ] = $this->clean_output( $match[2] );
-            }
+        // Locate every line marker before consuming any content. A greedy
+        // whitespace match must not swallow an empty item and its next ID.
+        $output = trim( str_replace( [ "\r\n", "\r" ], "\n", (string) $output ) );
+        $count = preg_match_all( '/(*ANY)^[\h\p{Cf}]*\[([0-9]+)\]/mu', $output, $matches, PREG_OFFSET_CAPTURE );
+        if ( $count !== $expected_count || $matches[0][0][1] !== 0 ) {
+            $this->translation_failure( 'incomplete_response', 'Batch output has an unexpected preamble or item count.' );
         }
         $parsed = [];
-        for ( $index = 1; $index <= $expected_count; $index++ ) {
-            if ( empty( $results[ $index ] ) ) {
-                $this->translation_failure( 'incomplete_response', 'Batch translation missing segment [' . $index . '] - received ' . count( $results ) . ' of ' . $expected_count . '.' );
+        foreach ( $matches[0] as $i => $marker ) {
+            $start = $marker[1] + strlen( $marker[0] );
+            $end = $matches[0][ $i + 1 ][1] ?? strlen( $output );
+            if ( $matches[1][$i][0] !== (string) ( $i + 1 ) || $start >= $end || ! ctype_space( $output[$start] ) ) {
+                $this->translation_failure( 'incomplete_response', 'Batch output contains missing, duplicate or out-of-order item identifiers.' );
             }
-            $parsed[] = $results[ $index ];
+            $value = $this->clean_output( substr( $output, $start, $end - $start ) );
+            if ( $value === '' ) $this->translation_failure( 'incomplete_response', 'Batch output contains an empty item.' );
+            $parsed[] = $value;
         }
         return $parsed;
     }

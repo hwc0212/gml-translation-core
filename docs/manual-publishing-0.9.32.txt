@@ -1,0 +1,27 @@
+Core 0.9.32 / GML Translate manual publishing review candidate
+2026-12-11
+
+Problem and behavior
+A newly published source can reach a normal AI worker before a human can fill its translations. The supported native workflow now previews one exact source and missing-only human translations, then atomically prepares them and activates bounded protection before the source is saved. Global AI flags remain enabled; unrelated normal work is verified with a mock provider.
+
+Scope
+New preparations explicitly default to declared text plus newly observed assets. Old baseline text follows ordinary AI rules. An optional full-page scope also protects old shared assets. Existing local.2 states with no scope remain full-page on upgrade. Shared identities can affect other resources; a declared-text reference list is not a list of all affected URLs.
+
+Review and concurrency
+Only declared-text shared writes expand the reference review (maximum 1000, probe limit 1001); database read failure and actual limit overflow use different safe diagnostics. Initial inputs are bounded to 10 published post resources, 1000 identities, 12 local languages and 8192 bytes per text. TM/unfinished queue review is bounded to 12000 rows. New observations are retained in the existing option, within the existing manifest transaction where applicable, so later removal cannot free an old queue callback. Storage failure queues nothing. Overflow remains fail-closed, with no force-clear or automatic recovery promise.
+
+Use current-generation live references rather than retained redirect/excluded history. Unfinished pending/processing/failed tuples still require valid stored translations. Finish has no force or expiry. FR-only live content cannot finish while ES/DE/RU remain missing. Finish neither retries nor schedules provider work. Consuming the SELECT FOR UPDATE result itself avoids a REPEATABLE READ stale-snapshot race. A private title/content/excerpt confirmation digest catches same-timestamp source drift without changing the global source-revision algorithm.
+
+Existing rows are never overwritten by this workflow. In-flight/abandoned worker or manual-AI work prevents activation/removal; an already sent request cannot be undone. Known declared identities are protected across shared uses. Unknown text not yet observed on the protected resource cannot retroactively cancel work already sent elsewhere.
+
+Inherited prerequisites
+The preceding commit contains the already-tested WooCommerce caption text-consumer protection and durable readiness drain/retry recovery from the local.3 candidate. They are not attributed to the shared-impact production report. No source/translation records, schema, thresholds or global AI settings are migrated at activation.
+
+Validation and provenance
+The frozen GML Translate 2.11.2-rc.23-local.3 ZIP has SHA-256 d3f17342bdb2ce18bd16248af8e0c5a463ee7f2844fadd59b2fd89ecbe0f0dd2. Its 51 Core runtime files match this source exactly. Core metadata advances to 0.9.32 for the committed lock; the ZIP's LOCAL-BUILD.json remains the original pre-commit build snapshot and must not be mistaken for the final Git commit identity. The consuming PR provides the source/lock mapping and the unchanged ZIP.
+
+Isolated NAS evidence: WordPress 7.1, PHP 8.3.33, MariaDB 10.6.28; native fresh installation, rc.22 upgrade and active local.2 upgrade; 32 manual-publication scenarios / 398 assertions, 20 real admin-browser checks, 163 full database scenarios including WooCommerce 10.5.3, 41 offline scripts and 311 PHP syntax checks. Feature scenarios are included in the full scenario count, not additive. Real provider HTTP attempts zero; normal unrelated work runs through a mock. No production database, credentials, external AI, email or inquiry. Limits and failures are tested, not bypassed.
+
+SEO, cache and rollback
+Existing source/manual writes retain readiness/review invalidation, shared internal cache namespace changes and the external resource URL outbox. No zero-cache-side-effect or public LiteSpeed/CDN freshness guarantee. Production theme, anonymous live pages, real cache providers and all external edges are untested in this round. Historical production error lacked SQL/count evidence, so its exact branch remains unknown.
+Do not remove protection by disabling the plugin, deleting its option or downgrading. Resolve required live/queued tuples or safely finish an unused unqueued candidate through the native entry, then use normal plugin replacement if needed. Corrupt/in-flight/overflow states require separate diagnosis; no universal forced recovery has been tested. Source, shared TM, per-language readiness and external caches have no single cross-system atomic rollback. No merge, tag, Release or deployment is authorized by this review candidate.

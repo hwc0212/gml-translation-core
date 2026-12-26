@@ -14,7 +14,7 @@ define( 'AUTH_KEY', 'gml-disposable-test-auth' );
 define( 'SECURE_AUTH_KEY', 'gml-disposable-test-secure' );
 define( 'LOGGED_IN_KEY', 'gml-disposable-test-login' );
 define( 'NONCE_KEY', 'gml-disposable-test-nonce' );
-define( 'DISABLE_WP_CRON', true );
+if ( ! defined( 'DISABLE_WP_CRON' ) ) define( 'DISABLE_WP_CRON', true );
 define( 'WP_HTTP_BLOCK_EXTERNAL', true );
 if ( ! defined('SAVEQUERIES') ) define( 'SAVEQUERIES', true );
 if ( getenv('GML_TEST_REDIS_HOST') ) {

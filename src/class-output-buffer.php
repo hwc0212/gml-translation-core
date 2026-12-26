@@ -15,17 +15,21 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
+require_once __DIR__ . '/class-html-parser.php';
+
 class GML_Translation_Output_Buffer {
 
     protected $enabled     = false;
     protected $source_lang = '';
     protected $target_lang = '';
     protected $buffer_level = 0;
+    private $cache_proof = null;
 
     /** @var array<string, array<string, true>> Request-local upstream translations by language and text hash. */
     private static $pretranslated_texts = [];
 
-    public function __construct() {
+    public function __construct( $register_hooks = true ) {
+        if ( ! $register_hooks ) return;
         add_action( 'template_redirect', [ $this, 'start_buffer' ], 1 );
         add_action( 'shutdown',          [ $this, 'end_buffer'   ], 999 );
     }
@@ -42,9 +46,15 @@ class GML_Translation_Output_Buffer {
             $this->source_lang = GML_Language_Utils::normalize_code( $this->source_lang ) ?: 'en';
         }
         $this->target_lang = $this->detect_target_language();
+        $this->cache_proof = apply_filters( 'gml_resource_cache_render_start', null, $this->target_lang );
 
         // Nothing to do if we're already on the source language
         if ( $this->target_lang === $this->source_lang ) {
+            if ( $this->cache_proof !== null ) {
+                $this->enabled = true;
+                ob_start( [ $this, 'process_source_buffer' ] );
+                $this->buffer_level = ob_get_level();
+            }
             return;
         }
 
@@ -88,33 +98,16 @@ class GML_Translation_Output_Buffer {
 
     // ── Buffer callback ───────────────────────────────────────────────────────
 
+    public function process_source_buffer( $html ) {
+        return $this->is_html( $html ) ? apply_filters( 'gml_resource_cache_rendered_html', $html, $this->cache_proof ) : $html;
+    }
+
     public function process_buffer( $html ) {
             if ( ! $this->is_html( $html ) ) {
                 return $html;
             }
             if (!GML_Resource_Manifest_Store::tables_ready()) {
                 return $this->protect_incomplete_translation($html);
-            }
-
-            // ── Page-level HTML cache ────────────────────────────────────────────
-            // For non-logged-in visitors, cache the fully translated HTML output
-            // keyed by URL + language. This skips the entire parse → translate →
-            // rebuild pipeline for repeat visits to the same page.
-            //
-            // Logged-in users always get fresh output (admin bar, user-specific
-            // content like "Hello, [name]", WooCommerce cart count, etc.).
-            //
-            // Cache is stored as a WordPress transient (auto-expires after 1 hour).
-            // Invalidated when new translations are saved (queue processor).
-            $use_page_cache = $this->can_use_page_cache();
-            $page_cache_key = '';
-
-            if ( $use_page_cache ) {
-                $page_cache_key = GML_Page_Cache::key( $this->target_lang );
-                $cached_html    = get_transient( $page_cache_key );
-                if ( $cached_html !== false ) {
-                    return $cached_html;
-                }
             }
 
             // ── Safety: skip translation if resources are tight ──────────────────
@@ -137,6 +130,31 @@ class GML_Translation_Output_Buffer {
                 if ( $headroom < max( $needed, 16 * 1024 * 1024 ) ) {
                     return $this->protect_incomplete_translation( $html );
                 }
+            }
+
+            // Bound the work before reading or parsing a signed cache hit.
+            $signed = is_array( $this->cache_proof );
+            $page_cache_key = '';
+            try {
+                if ( $this->cacheable_response( $html, $signed ) ) {
+                    $page_cache_key = GML_Page_Cache::key( $this->target_lang );
+                    $input_digest = hash( 'sha256', $html );
+                    $cached = get_transient( $page_cache_key );
+                    if ( is_array( $cached ) && ( $cached['input'] ?? null ) === $input_digest
+                        && ( $cached['signed'] ?? null ) === $signed
+                        && is_string( $cached['html'] ?? null ) && $cached['html'] !== ''
+                        && strlen( $cached['html'] ) <= 2097152
+                        && $this->current_cached_page( $cached, $signed )
+                        && $this->same_cache_request( $page_cache_key, $cached['html'], $signed ) ) {
+                        do_action( 'gml_resource_page_cache_hit' );
+                        return $cached['html'];
+                    }
+                    unset( $cached );
+                }
+            } catch ( Throwable $unused ) {
+                // Optional storage / proof reads must not abort the response.
+                unset( $cached );
+                $page_cache_key = '';
             }
 
             try {
@@ -172,9 +190,8 @@ class GML_Translation_Output_Buffer {
                 $parser     = new GML_HTML_Parser();
                 $parsed     = $parser->parse( $html_clean );
                 $translated = ( new GML_Translator() )->translate( $parsed, $this->target_lang );
-                $is_index_ready = $this->publication_is_index_ready(
-                    $this->translation_is_index_ready( $translated )
-                );
+                $translation_ready = $this->translation_is_index_ready( $translated );
+                $is_index_ready = $this->publication_is_index_ready( $translation_ready );
                 $result     = $parser->rebuild( $translated );
 
                 // ── Server-side link rewriting ───────────────────────────────
@@ -198,12 +215,21 @@ class GML_Translation_Output_Buffer {
                 }
 
                 // ── Store in page-level cache ────────────────────────────────
-                // Cache the translated HTML for non-logged-in visitors.
-                // Incomplete pages may be cached, but they carry noindex and no
-                // hreflang. A generation bump invalidates them whenever content
-                // or translation state changes, including Redis-backed caches.
-                if ( $use_page_cache && $page_cache_key && $this->html_is_cache_safe( $result ) ) {
-                    set_transient( $page_cache_key, $result, HOUR_IN_SECONDS );
+                $result = apply_filters( 'gml_resource_cache_rendered_html', $result, $this->cache_proof );
+                if ( $page_cache_key !== '' ) {
+                    try {
+                        if ( is_string( $result ) && strlen( $result ) <= 2097152
+                            && apply_filters( 'gml_resource_cache_can_store', true )
+                            && ( apply_filters( 'gml_translation_frontend_enqueue', true ) || $translation_ready )
+                            && $this->same_cache_request( $page_cache_key, $result, $signed ) ) {
+                            set_transient( $page_cache_key, [
+                                'input' => $input_digest, 'signed' => $signed,
+                                'indexable' => $is_index_ready, 'html' => $result,
+                            ], HOUR_IN_SECONDS );
+                        }
+                    } catch ( Throwable $unused ) {
+                        // A cache write failure does not invalidate a successful translation.
+                    }
                 }
 
                 return $result;
@@ -325,6 +351,30 @@ class GML_Translation_Output_Buffer {
             return $tag . $html;
         }
 
+        private function current_cached_page( array $cached, $signed ) {
+            if ( $signed ) {
+                return GML_Cache_Proof::verify( $cached['html'], $this->cache_proof ) === ''
+                    && $this->cache_proof === GML_Cache_Proof::start( null, $this->target_lang );
+            }
+            // Without an external proof adapter a policy change can still
+            // withdraw publication without changing the source HTML.
+            return is_bool( $cached['indexable'] ?? null )
+                && $cached['indexable'] === $this->publication_is_index_ready( $cached['indexable'] );
+        }
+
+        private function cacheable_response( $html, $signed ) {
+            return ( $signed || ! has_filter( 'gml_resource_cache_render_start' ) )
+                && $this->can_use_page_cache() && (int) http_response_code() === 200
+                && $this->html_is_cache_safe( $html );
+        }
+
+        // Transient filters and concurrent publications can change the
+        // response or the current namespace after the initial lookup.
+        private function same_cache_request( $key, $html, $signed ) {
+            return $key === GML_Page_Cache::key( $this->target_lang )
+                && $this->cacheable_response( $html, $signed );
+        }
+
         /**
          * Shared translated HTML is only safe for anonymous, cacheable GET
          * requests that carry no commerce/session identity or attribution data.
@@ -333,7 +383,9 @@ class GML_Translation_Output_Buffer {
             if ( is_user_logged_in() || strtoupper( (string) ( $_SERVER['REQUEST_METHOD'] ?? 'GET' ) ) !== 'GET' ) {
                 return false;
             }
-            if ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) {
+            if ( ! empty( $_SERVER['HTTP_AUTHORIZATION'] ) || ! empty( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] )
+                || isset( $_SERVER['PHP_AUTH_USER'] )
+                || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
                 return false;
             }
             if ( GML_Page_Cache::has_tracking_parameters( $_SERVER['REQUEST_URI'] ?? '/' ) ) {
@@ -373,8 +425,8 @@ class GML_Translation_Output_Buffer {
                 }
             }
 
-            return ! preg_match(
-                '/(?:\b_wpnonce\b|\bwp_nonce\b|\bcsrf\b|\bnonce\s*=|g-recaptcha|h-captcha|cf-turnstile)/i',
+            return 0 === preg_match(
+                '/(?:\b_wpnonce\b|\bwp_nonce\b|\bcsrf\b|\bnonce\s*=|(?:name|id)\s*=\s*["\x27]?[a-z0-9_.:-]*(?:nonce|csrf)|g-recaptcha|h-captcha|cf-turnstile)/i',
                 (string) $html
             );
         }
@@ -443,6 +495,12 @@ class GML_Translation_Output_Buffer {
                 continue;
             }
 
+            if ( ! GML_HTML_Parser::is_markup_start($html,$lt) ) {
+                $result .= '<';
+                $pos = $lt + 1;
+                continue;
+            }
+
             // Find the end of this tag
             $gt = $this->find_tag_end( $html, $lt );
             if ( $gt === false ) {
@@ -503,6 +561,10 @@ class GML_Translation_Output_Buffer {
                 $next_lt = strpos( $html, '<', $j );
                 if ( $next_lt === false ) break;
 
+                if ( ! GML_HTML_Parser::is_markup_start($html,$next_lt) ) {
+                    $j = $next_lt + 1;
+                    continue;
+                }
                 $next_gt = $this->find_tag_end( $html, $next_lt );
                 if ( $next_gt === false ) break;
 
@@ -581,6 +643,7 @@ class GML_Translation_Output_Buffer {
     protected function rewrite_internal_links( $html ) {
         $home_url    = home_url();
         $home_origin = rtrim( $home_url, '/' );
+        $excluded_paths = GML_URL_Helper::navigation_excluded_paths();
         $prefix      = '/' . $this->target_lang . '/';
 
         // Build language code pattern for detecting existing prefixes.
@@ -598,14 +661,19 @@ class GML_Translation_Output_Buffer {
 
         return $this->map_html_tags(
             $html,
-            function( $tag ) use ( $home_origin, $prefix, $lang_pattern ) {
+            function( $tag ) use ( $home_origin, $prefix, $lang_pattern, $excluded_paths ) {
                 if ( preg_match( '/^<a\b/i', $tag ) ) {
-                    return $this->rewrite_tag_url_attribute( $tag, 'a', 'href', $home_origin, $prefix, $lang_pattern );
+                    return $this->rewrite_tag_url_attribute( $tag, 'a', 'href', $home_origin, $prefix, $lang_pattern, $excluded_paths );
                 }
                 if ( preg_match( '/^<form\b/i', $tag ) ) {
-                    return $this->rewrite_tag_url_attribute( $tag, 'form', 'action', $home_origin, $prefix, $lang_pattern );
+                    return $this->rewrite_tag_url_attribute( $tag, 'form', 'action', $home_origin, $prefix, $lang_pattern, $excluded_paths );
                 }
                 return $tag;
+            },
+            function( $json ) use ( $home_origin, $prefix, $lang_pattern, $excluded_paths ) {
+                return GML_Breadcrumb_JSONLD::map( $json, null, function( $url ) use ( $home_origin, $prefix, $lang_pattern, $excluded_paths ) {
+                    return $this->rewrite_single_url( $url, $home_origin, $prefix, $lang_pattern, $excluded_paths );
+                } );
             }
         );
     }
@@ -614,87 +682,17 @@ class GML_Translation_Output_Buffer {
      * Rewrite one URL value; return the original when it is not a safe public
      * link inside this WordPress installation.
      */
-    protected function rewrite_single_url( $url, $home_origin, $prefix, $lang_pattern ) {
-        // Skip empty, anchors, non-http schemes
-        if ( $url === '' || $url[0] === '#' ) {
-            return $url;
-        }
-        if ( preg_match( '/^(mailto:|tel:|javascript:|data:)/i', $url ) ) {
-            return $url;
-        }
-
-        $path = null;
-
-        $is_absolute = preg_match( '#^https?://#i', $url ) || strpos( $url, '//' ) === 0;
-        if ( $is_absolute ) {
-            if ( class_exists( 'GML_URL_Helper' ) ) {
-                $path = GML_URL_Helper::internal_absolute_path( $url );
-            } else {
-                $url_parts  = wp_parse_url( $url );
-                $home_parts = wp_parse_url( $home_origin );
-                $path = is_array( $url_parts ) && is_array( $home_parts )
-                    && strtolower( (string) ( $url_parts['host'] ?? '' ) ) === strtolower( (string) ( $home_parts['host'] ?? '' ) )
-                    ? ( $url_parts['path'] ?? '/' )
-                    : null;
-            }
-            if ( $path === null ) {
-                return $url; // external or outside this WordPress installation
-            }
-        } elseif ( $url[0] === '/' ) {
-            $path = $url;
-        } else {
-            return $url; // relative — skip
-        }
-
-        if ( $path[0] !== '/' ) {
-            $path = '/' . $path;
-        }
-
-        // Work with a path relative to home_url(). This prevents root-relative
-        // links on subdirectory installs becoming /lang/subdirectory/... .
-        if ( class_exists( 'GML_URL_Helper' ) ) {
-            $path = GML_URL_Helper::strip_home_path( $path );
-        }
-
-        // Skip WordPress system paths
-        if ( preg_match( '#^/(wp-admin|wp-login\.php|wp-json|wp-cron|wp-content|wp-includes)(/|$|\?)#i', $path ) ) {
-            return $url;
-        }
-
-        // Skip if already has a language prefix
-        if ( preg_match( '#^/(' . $lang_pattern . ')(/|$|\?)#', $path ) ) {
-            return $url;
-        }
-
-        // Skip WooCommerce AJAX / WordPress admin-ajax
-        if ( preg_match( '#[?&](wc-ajax|action)=#i', $url ) ) {
-            return $url;
-        }
-
-        // Skip feed URLs
-        if ( preg_match( '#^/feed(/|$)#i', $path ) || preg_match( '#/feed/?$#i', $path ) ) {
-            return $url;
-        }
-
-        $new_path = $prefix . ltrim( $path, '/' );
-
-        if ( $is_absolute ) {
-            $new_url = home_url( $new_path );
-        } else {
-            $new_url = class_exists( 'GML_URL_Helper' )
-                ? GML_URL_Helper::to_root_relative_path( $new_path )
-                : $new_path;
-        }
-
-        return $new_url;
+    protected function rewrite_single_url( $url, $home_origin, $prefix, $lang_pattern, array $excluded_paths = [] ) {
+        return GML_URL_Helper::localize_navigation_url( $url, $prefix, $lang_pattern, $excluded_paths );
     }
 
     /**
      * Scan real attributes outside quoted builder data and replace one URL.
      */
-    protected function rewrite_tag_url_attribute( $tag, $tag_name, $attribute_name, $home_origin, $prefix, $lang_pattern ) {
+    protected function rewrite_tag_url_attribute( $tag, $tag_name, $attribute_name, $home_origin, $prefix, $lang_pattern, array $excluded_paths = [] ) {
         $length = strlen( $tag );
         $cursor = 1 + strlen( $tag_name );
+        $url_range = null;
 
         while ( $cursor < $length ) {
             while ( $cursor < $length && ctype_space( $tag[ $cursor ] ) ) {
@@ -709,6 +707,7 @@ class GML_Translation_Output_Buffer {
                 $cursor++;
             }
             $name = substr( $tag, $name_start, $cursor - $name_start );
+            if ( $tag_name === 'a' && strcasecmp( $name, 'download' ) === 0 ) return $tag;
             while ( $cursor < $length && ctype_space( $tag[ $cursor ] ) ) {
                 $cursor++;
             }
@@ -737,12 +736,8 @@ class GML_Translation_Output_Buffer {
             }
             $value_end = $cursor;
 
-            if ( strcasecmp( $name, $attribute_name ) === 0 ) {
-                $url = substr( $tag, $value_start, $value_end - $value_start );
-                $new_url = $this->rewrite_single_url( $url, $home_origin, $prefix, $lang_pattern );
-                return $new_url === $url
-                    ? $tag
-                    : substr_replace( $tag, $new_url, $value_start, $value_end - $value_start );
+            if ( $url_range === null && strcasecmp( $name, $attribute_name ) === 0 ) {
+                $url_range = [ $value_start, $value_end ];
             }
 
             if ( $quote !== '' && $cursor < $length ) {
@@ -750,19 +745,31 @@ class GML_Translation_Output_Buffer {
             }
         }
 
-        return $tag;
+        if ( $url_range === null ) return $tag;
+        list( $value_start, $value_end ) = $url_range;
+        $url = substr( $tag, $value_start, $value_end - $value_start );
+        $decoded = html_entity_decode( $url, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+        $new_url = $this->rewrite_single_url( $decoded, $home_origin, $prefix, $lang_pattern, $excluded_paths );
+        return $new_url === $decoded
+            ? $tag
+            : substr_replace( $tag, esc_attr( $new_url ), $value_start, $value_end - $value_start );
     }
 
     /**
      * Map complete HTML tags without treating a quoted > as a tag boundary.
      * Raw script/style/SVG blocks and comments remain byte-for-byte unchanged.
      */
-    protected function map_html_tags( $html, callable $callback ) {
+    public static function map_markup_tags( $html, callable $callback ) {
+        $mapper = new self( false );
+        return $mapper->map_html_tags( $html, $callback );
+    }
+
+    protected function map_html_tags( $html, callable $callback, callable $jsonld_callback = null ) {
         $html     = (string) $html;
         $length   = strlen( $html );
         $offset   = 0;
         $result   = '';
-        $raw_tags = [ 'script', 'style', 'noscript', 'textarea', 'svg', 'iframe' ];
+        $raw_tags = [ 'script', 'style', 'noscript', 'textarea', 'svg', 'iframe', 'pre', 'code' ];
 
         while ( $offset < $length ) {
             $start = strpos( $html, '<', $offset );
@@ -783,6 +790,12 @@ class GML_Translation_Output_Buffer {
                 continue;
             }
 
+            if ( ! GML_HTML_Parser::is_markup_start($html,$start) ) {
+                $result .= '<';
+                $offset = $start + 1;
+                continue;
+            }
+
             $end = $this->find_tag_end( $html, $start );
             if ( $end === false ) {
                 $result .= substr( $html, $start );
@@ -791,13 +804,29 @@ class GML_Translation_Output_Buffer {
             $tag = substr( $html, $start, $end - $start + 1 );
 
             if ( preg_match( '/^<([a-zA-Z][a-zA-Z0-9]*)\b/', $tag, $match ) && in_array( strtolower( $match[1] ), $raw_tags, true ) ) {
-                $close_pattern = '#</' . preg_quote( $match[1], '#' ) . '\s*>#i';
-                if ( preg_match( $close_pattern, $html, $close, PREG_OFFSET_CAPTURE, $end + 1 ) ) {
-                    $raw_end = $close[0][1] + strlen( $close[0][0] );
+                $raw_name = strtolower( $match[1] );
+                if ( in_array( $raw_name, [ 'svg', 'code', 'pre' ], true ) ) {
+                    // Share the balanced boundary with text replacement.
+                    $raw_end = $raw_name === 'svg' && preg_match( '~/\s*>$~', $tag )
+                        ? $end + 1 : GML_HTML_Parser::protected_element_end( $html, $end + 1, $raw_name );
                     $result .= substr( $html, $start, $raw_end - $start );
                     $offset = $raw_end;
                     continue;
                 }
+                $close_pattern = '#</' . preg_quote( $match[1], '#' ) . '\s*>#i';
+                if ( preg_match( $close_pattern, $html, $close, PREG_OFFSET_CAPTURE, $end + 1 ) ) {
+                    $raw_end = $close[0][1] + strlen( $close[0][0] );
+                    if ( strtolower($match[1]) === 'script' && $jsonld_callback && GML_Breadcrumb_JSONLD::is_script_tag($tag) ) {
+                        $result .= $tag . call_user_func($jsonld_callback, substr($html,$end+1,$close[0][1]-$end-1)) . $close[0][0];
+                    } else {
+                        $result .= substr( $html, $start, $raw_end - $start );
+                    }
+                    $offset = $raw_end;
+                    continue;
+                }
+                // An unterminated raw-text element consumes the remaining HTML.
+                $result .= substr( $html, $start );
+                break;
             }
 
             $result .= call_user_func( $callback, $tag );
@@ -813,7 +842,7 @@ class GML_Translation_Output_Buffer {
         for ( $cursor = $start + 1; $cursor < $length; $cursor++ ) {
             $char = $html[ $cursor ];
             if ( $quote !== '' ) {
-                if ( $char === $quote && $html[ $cursor - 1 ] !== '\\' ) {
+                if ( $char === $quote ) {
                     $quote = '';
                 }
                 continue;
