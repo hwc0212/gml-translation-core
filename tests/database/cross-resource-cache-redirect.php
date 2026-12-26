@@ -22,6 +22,39 @@ $source=GML_Resource_Identity::for_term($term['term_id'],'category');$target=GML
 $node=['text'=>$body_text,'hash'=>md5($body_text),'context_type'=>'text'];
 foreach(['es','de','ru','fr']as$lang)GML_Translation_Memory::insert_missing_batch([['source_text'=>$body_text,'source_hash'=>md5($body_text),'source_lang'=>'en','target_lang'=>$lang,'translated_text'=>strtoupper($lang).' human '.$body_text,'context_type'=>'text','status'=>$lang==='es'?'auto':'manual']]);
 cr_check(GML_Resource_Manifest_Store::save_complete($target,[$node])===true,'target inventory stored');$tm=GML_Resource_Manifest_Store::get_by_key($target->get_key());
+if ( $case === 'valid' ) {
+    // A real database read error for a live page must not turn a public
+    // 404 into confirmation that the URL is historical.
+    $url = $target->get_source_url();
+    $live = [ 'resource_id'=>(int) $tm->id, 'resource_key'=>$target->get_key(), 'urls'=>[ $url ] ];
+    $requested = [ 'state'=>'requested', 'requested_at'=>time()-10 ];
+    $count = 0;
+    $missing = static function() use ( &$count ) {
+        $count++;
+        return [ 'response'=>[ 'code'=>404 ], 'headers'=>[], 'body'=>'Missing' ];
+    };
+    $injected = false;
+    $bad = static function( $sql ) use ( &$injected, $wpdb, $target_id ) {
+        if ( strpos( $sql, "SELECT * FROM {$wpdb->posts} WHERE ID = $target_id LIMIT 1" ) === 0 ) {
+            $injected = true;
+            return 'SELECT id FROM absent_resource_fixture';
+        }
+        return $sql;
+    };
+    add_filter( 'pre_http_request', $missing, 99 );
+    wp_cache_delete( $target_id, 'posts' );
+    $old = $wpdb->suppress_errors( true );
+    add_filter( 'query', $bad );
+    try { $fault = GML_LiteSpeed_Cache_Adapter::consume( $url, $live, $requested ); }
+    finally { remove_filter( 'query', $bad ); $wpdb->suppress_errors( $old ); }
+    gml_db_assert( $injected && ( $fault['error'] ?? '' ) === 'cache_resource_unavailable' && !$count,
+        'database error cannot verify a current 404 as retired, got ' . ( $fault['scope'] ?? $fault['error'] ?? 'unknown' ) );
+    $current = GML_LiteSpeed_Cache_Adapter::consume( $url, $live, $requested );
+    $retired = GML_LiteSpeed_Cache_Adapter::consume( home_url( '/former-fixture/' ), $live, $requested );
+    remove_filter( 'pre_http_request', $missing, 99 );
+    gml_db_assert( ( $current['error'] ?? '' ) === 'public_http_404' && ( $retired['scope'] ?? '' ) === 'anonymous_removed_url'
+        && $count === 2, 'current and genuinely retired 404 responses remain distinct after recovery' );
+}
 $chain=[$source->get_source_url(),$target->get_source_url()];if($case==='chain')array_splice($chain,1,0,[home_url('/known-middle/'),home_url('/known-last/')]);
 cr_check(GML_Resource_Manifest_Store::record_state($source,'permanent_redirect',['destination'=>$target->get_source_url(),'chain'=>$chain])===true,'existing manifest records explicit fixture migration');$sm=GML_Resource_Manifest_Store::get_by_key($source->get_key());
 $fixture=['source'=>$source,'target'=>$target,'source_row'=>$sm,'target_row'=>$tm,'chain'=>$chain,'body'=>$body_text];$GLOBALS['cr_fixture']=$fixture;

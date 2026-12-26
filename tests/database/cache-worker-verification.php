@@ -120,6 +120,64 @@ foreach ( [ 'scan', 'cursor', 'retry' ] as $test ) {
     gml_db_assert( GML_Page_Cache::pending_clusters() === [] && $calls === count( $plan['urls'] ), 'healthy read resumes ' . $test );
 }
 
+// Token reads must distinguish a DB outage from a newer resource version.
+// Seed a real offset, then force one more tick during the outage.
+foreach ( [ 'before_io', 'after_io', 'after_ack', 'due' ] as $stage ) {
+    cache_fixture_reset( $ids );
+    GML_Page_Cache::invalidate_resources( [ $ids[0] ] );
+    $plan = GML_Page_Cache::pending_clusters()[0];
+    $adapter = static function( $url ) use ( $plan ) {
+        return $url === $plan['urls'][0] ? true : [ 'state'=>'requested', 'requested_at'=>time() ];
+    };
+    GML_Resource_Cache_Worker::run();
+    $previous = GML_Resource_Cache_Worker::cursor( $ids[0] );
+    gml_db_assert( $previous['offset'] === 1, "$stage fixture advanced one URL" );
+    $previous['next_due'] = 0;
+    update_option( GML_Resource_Cache_Worker::CURSOR_PREFIX . $ids[0], $previous, false );
+    wp_clear_scheduled_hook( GML_Resource_Cache_Worker::CONTINUE_HOOK );
+    $calls = 0;
+    $adapter = static function() use ( &$calls, $stage ) {
+        $calls++;
+        return $stage === 'due' ? [ 'state'=>'requested', 'requested_at'=>time() ] : true;
+    };
+    $injected = false;
+    $ack_failed = false;
+    $fault = static function( $sql ) use ( $wpdb, $stage, $plan, &$injected, &$ack_failed, &$calls ) {
+        $name = $plan['name'];
+        if ( $stage === 'after_ack' && strpos( $sql, "DELETE FROM {$wpdb->options} WHERE option_name='$name'" ) === 0 ) {
+            $ack_failed = true;
+            return 'DELETE FROM missing_cache_ack_fixture WHERE id=0';
+        }
+        $token_read = strpos( $sql, "SELECT option_value FROM {$wpdb->options} WHERE option_name='$name'" ) === 0;
+        if ( ( $token_read && ( $stage === 'before_io' || ( $stage === 'after_io' && $calls ) || $ack_failed ) )
+            || ( $stage === 'due' && strpos( $sql, 'SELECT MIN(CASE WHEN c.option_value' ) === 0 ) ) {
+            $injected = true;
+            return 'SELECT id FROM missing_cache_token_fixture';
+        }
+        return $sql;
+    };
+    $suppressed = $wpdb->suppress_errors( true );
+    add_filter( 'query', $fault );
+    try {
+        GML_Resource_Cache_Worker::run();
+        if ( $stage !== 'due' ) GML_Resource_Cache_Worker::run();
+    } finally { remove_filter( 'query', $fault ); $wpdb->suppress_errors( $suppressed ); }
+    $status = get_option( 'gml_resource_cache_worker_status' );
+    $wake = wp_next_scheduled( GML_Resource_Cache_Worker::CONTINUE_HOOK );
+    $expected_calls = $stage === 'before_io' ? 0 : ( $stage === 'after_ack' ? count( $plan['urls'] ) - 1 : 1 );
+    $current = GML_Resource_Cache_Worker::cursor( $ids[0] );
+    gml_db_assert( $injected && $calls === $expected_calls && $status['state'] === 'outbox_read_failed'
+        && $wake >= time() + 50 && $wake <= time() + 65 && GML_Page_Cache::token_matches( $plan['name'], $plan['token'] )
+        && ( $stage === 'due' ? $current['offset'] === 1 && $current['state'] === 'requested' : $current === $previous ),
+        "$stage retains the token and confirmed progress with bounded recovery" );
+    $current['next_due'] = 0;
+    update_option( GML_Resource_Cache_Worker::CURSOR_PREFIX . $ids[0], $current, false );
+    $resumed = [];
+    $adapter = static function( $url ) use ( &$resumed ) { $resumed[] = $url; return true; };
+    GML_Resource_Cache_Worker::run();
+    gml_db_assert( GML_Page_Cache::pending_clusters() === [] && $resumed === array_slice( $plan['urls'], 1 ), "$stage resumes exactly at the previous confirmed offset" );
+}
+
 // Even a legacy adapter's confirmation cannot stand in for durable outbox removal.
 cache_fixture_reset($ids);
 GML_Page_Cache::invalidate_resources([$ids[0]]);

@@ -57,8 +57,15 @@ final class GML_Resource_Cache_Worker {
             hash( 'sha256', defined( 'GML_VERSION' ) ? GML_VERSION : '' ), time() + 5, time() + 5, self::CURSOR_PREFIX,
             strlen( GML_Page_Cache::CLUSTER_PREFIX ) + 1, $wpdb->esc_like( GML_Page_Cache::CLUSTER_PREFIX ) . '%', '^' . GML_Page_Cache::CLUSTER_PREFIX . '[1-9][0-9]*$'
         ) );
-        if ( $wpdb->last_error !== '' ) return time() + 3600;
+        if ( $wpdb->last_error !== '' ) return false;
         return $value === null ? null : max( time() + 5, (int) $value );
+    }
+    /** A failed read must not look like a replaced token and cause immediate replay. */
+    private static function current_token( array $cluster, &$read_failed ) {
+        global $wpdb;
+        $matches = GML_Page_Cache::token_matches( $cluster['name'], $cluster['token'] );
+        if ( $wpdb->last_error !== '' ) $read_failed = true;
+        return $matches && ! $read_failed;
     }
     /** Read-only, bounded diagnostic. No provider callbacks, purge or schedule. */
     public static function diagnostics() {
@@ -132,7 +139,7 @@ final class GML_Resource_Cache_Worker {
         if ( ! $lease ) return;
         $previous_status = (array) get_option( 'gml_resource_cache_worker_status', [] );
         $last_error = (array) ( $previous_status['last_error'] ?? [] );
-        $completed = 0; $processed = 0; $start = microtime( true ); $next = time() + 3600; $last = []; $write_failed = false;
+        $completed = 0; $processed = 0; $start = microtime( true ); $last = []; $write_failed = false;
         try {
             $clusters = GML_Page_Cache::pending_clusters( 5, true, get_option( 'gml_resource_cache_rotation', 0 ) );
             $read_failed = ! $clusters && $wpdb->last_error !== '';
@@ -153,7 +160,11 @@ final class GML_Resource_Cache_Worker {
                     if ( ! self::save_cursor( $cursor_id, $cursor ) ) $write_failed = true;
                     continue;
                 }
-                if ( ( $cursor['next_due'] ?? 0 ) > time() ) { $next = min( $next, $cursor['next_due'] ); continue; }
+                if ( ( $cursor['next_due'] ?? 0 ) > time() ) continue;
+                if ( ! self::current_token( $cluster, $read_failed ) ) {
+                    if ( $read_failed ) break;
+                    continue;
+                }
                 $ok = empty( $cluster['blocked'] ); $offset = (int) $cursor['offset'];
                 if ( ! $ok ) $cursor['state'] = 'blocked_urls';
                 foreach ( array_slice( $cluster['urls'], $offset ) as $url ) {
@@ -169,7 +180,7 @@ final class GML_Resource_Cache_Worker {
                         try { $result = is_wp_error( $version ) ? [ 'error' => $version->get_error_code() ] : call_user_func( $adapter, $url, $cluster, $previous ); }
                         catch ( Throwable $error ) { $result = false; }
                         if ( ! GML_Atomic_Option_Lock::refresh( self::LOCK, $lease, 180 ) ) return;
-                        if ( ! GML_Page_Cache::token_matches( $cluster['name'], $cluster['token'] ) ) { $ok = false; $cursor = []; break; }
+                        if ( ! self::current_token( $cluster, $read_failed ) ) { $ok = false; $cursor = []; break; }
                         if ( ! is_wp_error( $version ) && apply_filters( 'gml_resource_cluster_cache_version', null, $cluster, false ) !== $version ) { $ok = false; $cursor = []; break; }
                         // Legacy true retains its historical contract, never claims public proof.
                         if ( $result === true ) $result = [ 'state' => 'adapter_confirmed', 'verified_at' => time(), 'scope' => 'adapter_contract_only' ];
@@ -200,6 +211,7 @@ final class GML_Resource_Cache_Worker {
                     if ( ! $ok ) break;
                     $offset++; $cursor['offset'] = $offset; $cursor['providers'] = []; $cursor['next_due'] = 0;
                 }
+                if ( $read_failed ) break;
                 $guard = $version === null ? null : static function() use ( $cluster, $version, $lease ) {
                     return ! is_wp_error( $version ) && apply_filters( 'gml_resource_cluster_cache_version', null, $cluster, true ) === $version
                         && GML_Atomic_Option_Lock::refresh( self::LOCK, $lease, 180 );
@@ -209,7 +221,7 @@ final class GML_Resource_Cache_Worker {
                     $completed++; delete_option( $name );
                 } elseif ( ! GML_Atomic_Option_Lock::is_owner( self::LOCK, $lease ) ) {
                     return;
-                } elseif ( $cursor && GML_Page_Cache::token_matches( $cluster['name'], $cluster['token'] ) ) {
+                } elseif ( $cursor && self::current_token( $cluster, $read_failed ) ) {
                     // A failed token deletion needs the same bounded retry even
                     // when the adapter has no extra cross-resource version guard.
                     if ( $ok ) {
@@ -222,11 +234,12 @@ final class GML_Resource_Cache_Worker {
                     if ( in_array( $cursor['state'] ?? '', [ 'failed', 'blocked_urls', 'blocked_origin' ], true ) ) $cursor['next_due'] = null;
                     elseif ( empty( $cursor['next_due'] ) ) $cursor['next_due'] = time() + 5;
                     if ( ! self::save_cursor( $cursor_id, $cursor ) ) $write_failed = true;
-                } else { $next = min( $next, time() + 5 ); }
+                } elseif ( $read_failed ) break;
             }
             $remaining = GML_Page_Cache::pending_clusters( 6, true );
             $read_failed = $read_failed || ( ! $remaining && $wpdb->last_error !== '' );
             $next = self::next_active_due();
+            if ( $next === false ) $read_failed = true;
             $state = $remaining ? ( $next === null ? 'manual_required' : 'pending' ) : ( $last['state'] ?? 'idle' );
             if ( $read_failed ) $state = 'outbox_read_failed';
             if ( $write_failed ) $state = 'cursor_write_failed';

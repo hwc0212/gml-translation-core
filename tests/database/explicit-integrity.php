@@ -35,7 +35,10 @@ $queue = $wpdb->prefix . 'gml_queue';
 $index = $wpdb->prefix . 'gml_index';
 $job_name = GML_Manual_Translation::JOB;
 $errors = [];
-foreach ( [ 'stale', 'read', 'old_source', 'expired', 'candidate_write', 'candidate', 'missing' ] as $case ) {
+foreach ( [ 'stale', 'read', 'old_source', 'expired', 'pre_expired', 'pre_conflict', 'expiry_storage', 'candidate_job', 'candidate_row', 'candidate_write', 'candidate', 'missing' ] as $case ) {
+    $ordinary = in_array( $case, [ 'pre_expired','pre_conflict','expiry_storage' ], true );
+    update_option( 'gml_translation_paused', ! $ordinary );
+    update_option( GML_Translation_Queue_Scope::NORMAL_OPTION, (int) $ordinary );
     wp_cache_delete( $job_name, 'options' );
     delete_option( $job_name );
     $text = 'Fixture explicit source ' . wp_generate_uuid4();
@@ -59,7 +62,16 @@ foreach ( [ 'stale', 'read', 'old_source', 'expired', 'candidate_write', 'candid
         $wpdb->update( $wpdb->options, [ 'option_value'=>maybe_serialize( $other ) ], [ 'option_name'=>$job_name ] );
     }
     $injected = false;
-    $filter = static function( $sql ) use ( $wpdb, $job_name, $candidate, $case, &$injected ) {
+    $filter = static function( $sql ) use ( $wpdb, $job_name, $candidate, $case, &$injected, $queue ) {
+        if ( ( $case === 'expiry_storage' || ( $case === 'candidate_row' && strpos( $sql, 'candidate_ready' ) !== false ) )
+            && strpos( $sql, 'UPDATE' ) === 0 && strpos( $sql, $queue ) !== false && strpos( $sql, "'failed'" ) !== false ) {
+            $injected = true;
+            return 'SELECT id FROM missing_explicit_fixture_table';
+        }
+        if ( $case === 'candidate_job' && strpos( $sql, 'UPDATE' ) === 0 && strpos( $sql, $job_name ) !== false && strpos( $sql, 'candidate' ) !== false ) {
+            $injected = true;
+            return 'SELECT id FROM missing_explicit_fixture_table';
+        }
         if ( ( $case === 'read' && strpos( $sql, "SELECT option_value FROM {$wpdb->options} WHERE option_name='$job_name'" ) === 0 )
             || ( $case === 'candidate_write' && strpos( $sql, 'INSERT INTO' ) === 0 && strpos( $sql, $candidate ) !== false ) ) {
             $injected = true;
@@ -74,6 +86,12 @@ foreach ( [ 'stale', 'read', 'old_source', 'expired', 'candidate_write', 'candid
     try {
         $result = GML_Manual_Translation::request( $id, GML_Manual_Translation::token( $snapshot ) );
         if ( ! in_array( $case, [ 'stale','read' ], true ) && ! is_wp_error( $result ) ) {
+            if ( $ordinary ) {
+                $accepted = GML_Manual_Translation::job();
+                if ( $case === 'pre_conflict' ) $accepted['snapshot'] = str_repeat( '0', 64 );
+                else $accepted['expires'] = time() - 1;
+                update_option( $job_name, $accepted, false );
+            }
             $worker = new GML_Explicit_Integrity_Worker();
             $worker->process_batch();
             $worker->process_batch();
@@ -92,10 +110,12 @@ foreach ( [ 'stale', 'read', 'old_source', 'expired', 'candidate_write', 'candid
         update_option( 'gml_source_lang', 'en' );
     }
     elseif ( $case === 'expired' ) $ok = $tm === null && $status === 'failed' && $calls === 1;
-    elseif ( $case === 'candidate_write' ) $ok = $injected && $tm === 'Existing manual' && $status === 'failed' && ( $job['state'] ?? '' ) === 'failed' && !$error && $calls === 1 && !get_option( $candidate );
+    elseif ( $case === 'expiry_storage' ) $ok = $injected && !$calls && !$tm && $status === 'pending' && $job['state'] === 'accepted';
+    elseif ( $ordinary ) $ok = !$error && !$calls && !$tm && $status === 'failed' && $job['state'] === 'failed';
+    elseif ( in_array( $case, [ 'candidate_job','candidate_row','candidate_write' ], true ) ) $ok = $injected && $tm === 'Existing manual' && $status === 'failed' && ( $job['state'] ?? '' ) === 'failed' && !$error && $calls === 1 && !get_option( $candidate );
     elseif ( $case === 'candidate' ) $ok = $tm === 'Existing manual' && ( $job['state'] ?? '' ) === 'candidate' && ( get_option( $candidate )['text'] ?? '' ) === 'Testo italiano' && $calls === 1;
     else $ok = $tm === 'Testo italiano' && $status === 'completed' && $calls === 1;
-    $ok = $ok && get_option( 'gml_translation_paused' );
+    $ok = $ok && (bool) get_option( 'gml_translation_paused' ) === !$ordinary;
     echo ( $ok ? 'PASS' : 'FAIL' ) . ": $case error=$error calls=$calls status=$status state=" . ( $job['state'] ?? 'none' ) . " injected=" . (int) $injected . "\n";
     if ( !$ok ) $errors[] = $case;
     delete_option( $candidate );

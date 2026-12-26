@@ -63,6 +63,9 @@ class GML_URL_Helper {
         if ( $path === null ) return $url;
 
         $pathname = substr( $path, 0, strcspn( $path, '?#' ) );
+        // Web servers can collapse or decode these separators before routing.
+        // Inspect the pathname only. Signed query strings may contain URLs.
+        if ( preg_match( '#//|%(?:2f|5c)#i', $pathname ) ) return $url;
         $home_path = self::get_home_path();
         if ( $home_path !== '' && $pathname !== $home_path && strpos( $pathname, $home_path . '/' ) !== 0 ) return $url;
 

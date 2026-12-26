@@ -44,6 +44,12 @@ function budget_fixture( $engine, $mode, array $texts, $type = 'text' ) {
         if ( $mode === 'empty_duplicate' ) $output = "[1] \n[1] Rohr\n[2] Ventil";
         if ( $mode === 'trailing_marker' ) $output = "[1] Pumpe\n[2] Rohr\n[3]";
         if ( $mode === 'inner_marker' ) $output = "[1] Pumpe\n   [1] Rohr\n[2] Ventil";
+        if ( $mode === 'nbsp_duplicate' ) $output = "[1] Pumpe\n\u{00a0}[1] Rohr\n[2] Ventil";
+        if ( $mode === 'unicode_blank' ) $output = "[1] \u{00a0}\u{200b}\u{202f}\n[2] Ventil";
+        if ( $mode === 'inline_duplicate' ) $output = "[1] Pumpe [2] Rohr\n[2] Ventil";
+        if ( $mode === 'unicode_indent' ) $output = "[1] Pumpe\u{00a0}A\n\u{202f}[2] Ventil";
+        if ( $mode === 'blank_single' ) $output = "\u{00a0}\u{200b}";
+        if ( $mode === 'numbered_single' ) $output = '[1] Pumpe';
         if ( $mode === 'pollution' ) $output = 'WordPress Gemini OpenAI';
         if ( $mode === 'multiline' ) $output = "[1] Zeile eins\r\nZeile zwei\r\n  [2] Ventil";
         if ( $mode === 'split_pollution' && strpos( $prompt, 'Valve' ) !== false ) {
@@ -99,7 +105,7 @@ foreach ( [ 'gemini', 'deepseek' ] as $engine ) {
     }
     list( $result, $requests ) = budget_fixture( $engine, 'single', [ 'Pump', 'Valve' ] );
     gml_db_assert( count( $result ?? [] ) === 2 && count( $requests ) === 4, "$engine final single-item fallback is bounded" );
-    foreach ( [ 'always_limit', 'malformed', 'partial', 'duplicate', 'empty_duplicate', 'trailing_marker', 'inner_marker', 'timeout', 'limit_partial', 'limit_timeout' ] as $mode ) {
+    foreach ( [ 'always_limit', 'malformed', 'partial', 'duplicate', 'empty_duplicate', 'trailing_marker', 'inner_marker', 'nbsp_duplicate', 'unicode_blank', 'inline_duplicate', 'timeout', 'limit_partial', 'limit_timeout' ] as $mode ) {
         list( $result, $requests, $error ) = budget_fixture( $engine, $mode, [ 'Pump', 'Valve' ] );
         gml_db_assert( $result === null, "$engine $mode never returns partial items" );
         if ( $mode === 'always_limit' ) gml_db_assert( $error['code'] === 'output_limit' && count( $requests ) <= 4, "$engine exhausted output is explicit, not repeated forever" );
@@ -112,6 +118,14 @@ foreach ( [ 'gemini', 'deepseek' ] as $engine ) {
     gml_db_assert( $result === null && $error['code'] === 'protected_term', "$engine changed structural tokens rejected" );
     list( $result, , $error ) = budget_fixture( $engine, 'pollution', [ 'Pump' ] );
     gml_db_assert( $result === null && $error['code'] === 'translation_contamination', "$engine prompt leakage rejected" );
+    list( $result ) = budget_fixture( $engine, 'unicode_indent', [ 'Pump A', 'Valve' ] );
+    gml_db_assert( $result === [ "Pumpe\u{00a0}A", 'Ventil' ], "$engine Unicode indentation does not remove legitimate non-breaking spaces" );
+    foreach ( [ 'blank_single', 'numbered_single' ] as $mode ) {
+        list( $result, , $error ) = budget_fixture( $engine, $mode, [ 'Pump' ] );
+        gml_db_assert( $result === null && $error['code'] === 'incomplete_response', "$engine rejects $mode without a matching source" );
+    }
+    list( $result ) = budget_fixture( $engine, 'numbered_single', [ '[1] Pump' ] );
+    gml_db_assert( $result === [ '[1] Pumpe' ], "$engine legitimate numbered single-item source is preserved" );
     list( $result ) = budget_fixture( $engine, 'multiline', [ 'First line and another', 'Valve' ] );
     gml_db_assert( $result === [ "Zeile eins\nZeile zwei", 'Ventil' ], "$engine multiline values and indented identifiers map cleanly" );
     foreach ( [ [ 'Pump','Pump','Valve' ], [ 'Pump','Pipe','Tube','Valve' ] ] as $sources ) {
