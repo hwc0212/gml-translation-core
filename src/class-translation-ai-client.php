@@ -341,11 +341,10 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
         if ( 1 !== preg_match( '/[^\s\p{Z}\p{Cf}]/u', $target ) ) {
             $this->translation_failure( 'incomplete_response', 'Translation contains no visible text.' );
         }
-        if ( preg_match_all( '/\[[0-9]+\]/', $target, $target_ids ) ) {
-            preg_match_all( '/\[[0-9]+\]/', $source, $source_ids );
-            if ( $target_ids[0] !== $source_ids[0] ) {
-                $this->translation_failure( 'incomplete_response', 'Translation contains unexpected numbered markers.' );
-            }
+        preg_match_all( '/\[[0-9]+\]/', $target, $target_ids );
+        preg_match_all( '/\[[0-9]+\]/', $source, $source_ids );
+        if ( $target_ids[0] !== $source_ids[0] ) {
+            $this->translation_failure( 'incomplete_response', 'Translation added, changed or omitted numbered references.' );
         }
         // Numeric percentages in prose are not printf's space-sign flag ("95% or").
         // Keep %% and adjacent directives such as 5%s in the format-argument check.

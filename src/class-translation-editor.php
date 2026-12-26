@@ -205,13 +205,13 @@ class GML_Translation_Editor_Core {
             wp_send_json_error( __( 'Choose one language. Retrying every failed translation at once is disabled for quota safety.', static::TEXT_DOMAIN ) );
         }
 
-        $count = GML_Queue_Processor::retry_failed( $lang, GML_Queue_Processor::RETRY_LIMIT );
+        $count = GML_Queue_Processor::retry_failed( $lang, GML_Queue_Processor::RETRY_LIMIT, $sample_snapshot );
         if ( $count < 1 ) {
             wp_send_json_error( __( 'No failed items were queued. Another retry sample may still be running.', static::TEXT_DOMAIN ) );
         }
 
         // Scheduling must succeed before resuming this explicitly approved sample.
-        $resumed = GML_Translation_Controls::resume_sample();
+        $resumed = GML_Translation_Controls::resume_sample( $sample_snapshot );
         if ( is_wp_error( $resumed ) ) {
             wp_send_json_error( __( $resumed->get_error_message(), static::TEXT_DOMAIN ) );
         }

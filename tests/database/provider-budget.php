@@ -126,6 +126,8 @@ foreach ( [ 'gemini', 'deepseek' ] as $engine ) {
     }
     list( $result ) = budget_fixture( $engine, 'numbered_single', [ '[1] Pump' ] );
     gml_db_assert( $result === [ '[1] Pumpe' ], "$engine legitimate numbered single-item source is preserved" );
+    list( $result, , $error ) = budget_fixture( $engine, 'normal', [ 'Pump [7]' ] );
+    gml_db_assert( $result === null && $error['code'] === 'incomplete_response', "$engine dropped source reference rejected" );
     list( $result ) = budget_fixture( $engine, 'multiline', [ 'First line and another', 'Valve' ] );
     gml_db_assert( $result === [ "Zeile eins\nZeile zwei", 'Ventil' ], "$engine multiline values and indented identifiers map cleanly" );
     foreach ( [ [ 'Pump','Pump','Valve' ], [ 'Pump','Pipe','Tube','Valve' ] ] as $sources ) {

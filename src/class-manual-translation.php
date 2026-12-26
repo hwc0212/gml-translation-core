@@ -161,20 +161,22 @@ final class GML_Manual_Translation {
         $candidate_only = false;
         $id=(int)$item->id;
         $pending = self::pending_id_from_storage( $job );
+        // Never retire only the option. If a queue write then failed, crash
+        // recovery could otherwise re-dispatch the explicit item as ordinary work.
         if ( $pending !== $id ) {
             if ( $pending === 0 && (int) ( $job['id'] ?? 0 ) === $id && ( $job['state'] ?? '' ) === 'generating' ) {
-                self::set_state( $id, 'failed', [ 'error'=>'manual_expired' ] );
+                self::retire_request( $job, 'manual_expired' );
             }
             return false;
         }
         $snapshot=self::snapshot($id);
         if(!$snapshot || !GML_Translation_Queue_Scope::matches_source( $snapshot['queue'] )
             || !hash_equals((string)($job['snapshot']??''),self::token($snapshot))) {
-            self::set_state($id,'failed',['error'=>'source_conflict']);
+            self::retire_request( $job, 'source_conflict' );
             return false;
         }
         if(GML_Translation_Text::obvious_contamination($item->source_text,$text)) {
-            self::set_state($id,'failed',['error'=>'translation_contamination']);
+            self::retire_request( $job, 'translation_contamination' );
             return false;
         }
         if(!empty($snapshot['tm'])) {
@@ -182,11 +184,11 @@ final class GML_Manual_Translation {
             $name='gml_translation_candidate_'.$id;
             $count=(int)$wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE %s",$wpdb->esc_like('gml_translation_candidate_').'%'));
             if ( $wpdb->last_error !== '' ) {
-                self::set_state( $id, 'failed', [ 'error'=>'candidate_read_failed' ] );
+                self::retire_request( $job, 'candidate_read_failed' );
                 return false;
             }
             if($count>=100 && get_option($name,null)===null) {
-                self::set_state($id,'failed',['error'=>'candidate_capacity_review_existing']);
+                self::retire_request( $job, 'candidate_capacity_review_existing' );
                 return false;
             }
             // A candidate and its review markers must become visible together.
@@ -224,7 +226,7 @@ final class GML_Manual_Translation {
         };
         $saved=GML_Translation_Memory::insert_missing_batch([array_merge($snapshot['queue'],['translated_text'=>$text,'status'=>'auto'])],$guard);
         if(!$saved || (int)$saved['inserted']!==1) {
-            self::set_state($id,'failed',['error'=>'write_conflict']);
+            self::retire_request( $job, 'write_conflict' );
             return false;
         }
         self::set_state($id,'saved');

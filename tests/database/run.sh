@@ -65,6 +65,8 @@ run_scenario php "$ROOT/queue-budget.php"
 expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/worker-integrity.php"
 expected_scenarios=$((expected_scenarios + 1))
+run_scenario php "$ROOT/legacy-retry.php"
+expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/explicit-integrity.php"
 run_scenario php "$ROOT/memory-missing-only.php"
 run_scenario php "$ROOT/manifest-queue-gap.php"

@@ -35,8 +35,8 @@ $queue = $wpdb->prefix . 'gml_queue';
 $index = $wpdb->prefix . 'gml_index';
 $job_name = GML_Manual_Translation::JOB;
 $errors = [];
-foreach ( [ 'stale', 'read', 'old_source', 'expired', 'pre_expired', 'pre_conflict', 'expiry_storage', 'candidate_job', 'candidate_row', 'candidate_write', 'candidate', 'missing' ] as $case ) {
-    $ordinary = in_array( $case, [ 'pre_expired','pre_conflict','expiry_storage' ], true );
+foreach ( [ 'stale', 'read', 'old_source', 'expired', 'expired_row', 'pre_expired', 'pre_conflict', 'expiry_storage', 'candidate_job', 'candidate_row', 'candidate_write', 'candidate', 'missing' ] as $case ) {
+    $ordinary = in_array( $case, [ 'pre_expired','pre_conflict','expiry_storage','expired_row' ], true );
     update_option( 'gml_translation_paused', ! $ordinary );
     update_option( GML_Translation_Queue_Scope::NORMAL_OPTION, (int) $ordinary );
     wp_cache_delete( $job_name, 'options' );
@@ -63,7 +63,7 @@ foreach ( [ 'stale', 'read', 'old_source', 'expired', 'pre_expired', 'pre_confli
     }
     $injected = false;
     $filter = static function( $sql ) use ( $wpdb, $job_name, $candidate, $case, &$injected, $queue ) {
-        if ( ( $case === 'expiry_storage' || ( $case === 'candidate_row' && strpos( $sql, 'candidate_ready' ) !== false ) )
+        if ( ( $case === 'expired_row' || $case === 'expiry_storage' || ( $case === 'candidate_row' && strpos( $sql, 'candidate_ready' ) !== false ) )
             && strpos( $sql, 'UPDATE' ) === 0 && strpos( $sql, $queue ) !== false && strpos( $sql, "'failed'" ) !== false ) {
             $injected = true;
             return 'SELECT id FROM missing_explicit_fixture_table';
@@ -80,13 +80,13 @@ foreach ( [ 'stale', 'read', 'old_source', 'expired', 'pre_expired', 'pre_confli
         return $sql;
     };
     GML_Explicit_Integrity_Worker::$calls = 0;
-    GML_Explicit_Integrity_Worker::$expire = $case === 'expired';
+    GML_Explicit_Integrity_Worker::$expire = in_array( $case, [ 'expired', 'expired_row' ], true );
     $suppress = $wpdb->suppress_errors( true );
     add_filter( 'query', $filter );
     try {
         $result = GML_Manual_Translation::request( $id, GML_Manual_Translation::token( $snapshot ) );
         if ( ! in_array( $case, [ 'stale','read' ], true ) && ! is_wp_error( $result ) ) {
-            if ( $ordinary ) {
+            if ( $ordinary && $case !== 'expired_row' ) {
                 $accepted = GML_Manual_Translation::job();
                 if ( $case === 'pre_conflict' ) $accepted['snapshot'] = str_repeat( '0', 64 );
                 else $accepted['expires'] = time() - 1;
@@ -94,6 +94,7 @@ foreach ( [ 'stale', 'read', 'old_source', 'expired', 'pre_expired', 'pre_confli
             }
             $worker = new GML_Explicit_Integrity_Worker();
             $worker->process_batch();
+            if ( $case === 'expired_row' ) remove_filter( 'query', $filter );
             $worker->process_batch();
         }
     } finally { remove_filter( 'query', $filter ); $wpdb->suppress_errors( $suppress ); }
@@ -110,6 +111,7 @@ foreach ( [ 'stale', 'read', 'old_source', 'expired', 'pre_expired', 'pre_confli
         update_option( 'gml_source_lang', 'en' );
     }
     elseif ( $case === 'expired' ) $ok = $tm === null && $status === 'failed' && $calls === 1;
+    elseif ( $case === 'expired_row' ) $ok = $injected && $calls === 1 && !$tm && $status === 'failed' && $job['state'] === 'failed';
     elseif ( $case === 'expiry_storage' ) $ok = $injected && !$calls && !$tm && $status === 'pending' && $job['state'] === 'accepted';
     elseif ( $ordinary ) $ok = !$error && !$calls && !$tm && $status === 'failed' && $job['state'] === 'failed';
     elseif ( in_array( $case, [ 'candidate_job','candidate_row','candidate_write' ], true ) ) $ok = $injected && $tm === 'Existing manual' && $status === 'failed' && ( $job['state'] ?? '' ) === 'failed' && !$error && $calls === 1 && !get_option( $candidate );
