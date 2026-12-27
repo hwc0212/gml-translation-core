@@ -25,7 +25,7 @@ class GML_Translation_Controls {
             if ( in_array( $action, [ 'pause_all', 'pause_lang' ], true ) ) return self::pause( $lang );
             if ( $action === 'resume_sample' ) return self::resume_sample( $post['gml_sample_snapshot'] ?? '' );
             if ( $action === 'restore_sample' ) return self::change_sample( true, $post['gml_sample_snapshot'] ?? '' );
-            if ( $action === 'pause_sample' ) return self::pause_sample();
+            if ( $action === 'pause_sample' ) return self::pause_sample( $post['gml_sample_snapshot'] ?? '' );
             return new WP_Error( 'invalid_action', 'Invalid translation action.' );
         }
         return null;
@@ -167,10 +167,30 @@ class GML_Translation_Controls {
         ) );
     }
 
-    public static function pause_sample() {
+    public static function pause_sample( $expected = null ) {
         if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Unauthorized' );
-        update_option( GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION, 1, false );
-        if ( ! GML_Translation_Queue_Scope::has_work_scope() ) GML_Queue_Processor::unschedule_cron();
+        global $wpdb;
+        $marker = GML_Queue_Processor::SAMPLE_OPTION;
+        $pause = GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION;
+        $raw = get_option( $marker, [] );
+        $changed = new WP_Error( 'sample_changed', 'The retry sample changed or could not be paused. Reload and review it.' );
+        if ( ! $raw || ! GML_Translation_Queue_Scope::sample_options_current( false, $registration ) || ! $registration ) return $changed;
+        if ( $expected !== null && ( ! is_string( $expected )
+            || ! hash_equals( GML_Translation_Queue_Scope::pause_snapshot( $registration, $raw ), $expected ) ) ) return $changed;
+        // A pause must not wait for the worker to release its lease. Bind
+        // the switch write to the still-current marker in one statement.
+        $written = $wpdb->query( $wpdb->prepare(
+            "INSERT INTO {$wpdb->options} (option_name,option_value,autoload)
+             SELECT %s,'1','no' FROM {$wpdb->options} m
+             WHERE m.option_id=%d AND m.option_name=%s AND BINARY m.option_value=BINARY %s
+             ON DUPLICATE KEY UPDATE option_value='1'",
+            $pause, $registration, $marker, maybe_serialize( $raw )
+        ) );
+        if ( ! $written ) return $changed;
+        foreach ( [ $pause, 'alloptions', 'notoptions' ] as $key ) wp_cache_delete( $key, 'options' );
+        if ( ! GML_Translation_Queue_Scope::has_work_scope() && GML_Manual_Translation::pending_id_from_storage() === 0 ) {
+            GML_Queue_Processor::unschedule_cron();
+        }
         return true;
     }
 

@@ -170,6 +170,53 @@ foreach ( [ 'schedule', 'dispatch_write', 'disabled', 'stale_job', 'human', 'hum
     $wpdb->delete( $queue, [ 'id'=>$id ] );
     $wpdb->delete( $index, [ 'source_hash'=>$row['source_hash'] ] );
 }
+// Administrative Pause must follow the registration, while allowing progress
+// inside the same running sample and an in-flight worker lease.
+update_option( 'gml_languages', $langs );
+delete_option( $job );
+delete_option( $marker );
+update_option( $global, 0 );
+update_option( $normal, 0 );
+update_option( $pause, 0 );
+list( $id, $row ) = $make();
+$wpdb->update( $queue, [ 'status'=>'pending', 'attempts'=>0 ], [ 'id'=>$id ] );
+update_option( $marker, [ $id ] );
+$view = GML_Translation_Controls::sample_status();
+$old_pause = $view['pause_snapshot'] ?? $view['snapshot'];
+delete_option( $marker );
+update_option( $marker, [ $id ] );
+$check( is_wp_error( $admin( 'pause_sample', $old_pause ) ) && !get_option( $pause ), 'stale pause cannot stop a replacement sample' );
+update_option( $pause, 0 );
+$view = GML_Translation_Controls::sample_status();
+$now_pause = $view['pause_snapshot'] ?? $view['snapshot'];
+if ( class_exists( 'GML_Admin_Settings' ) ) {
+    $admin_page = ( new ReflectionClass( 'GML_Admin_Settings' ) )->newInstanceWithoutConstructor();
+    $render = new ReflectionMethod( $admin_page, 'render_translations_tab' );
+    $render->setAccessible( true );
+    ob_start();
+    $render->invoke( $admin_page );
+    $html = ob_get_clean();
+    $check( strpos( $html, 'value="pause_sample"' ) !== false && strpos( $html, 'value="'.$now_pause.'"' ) !== false,
+        'running sample form carries its pause confirmation' );
+}
+$wpdb->update( $queue, [ 'status'=>'processing' ], [ 'id'=>$id ] );
+$owner = GML_Atomic_Option_Lock::acquire( GML_Queue_Processor::LOCK_OPTION, 60 );
+try {
+    $check( $owner && true === $admin( 'pause_sample', $now_pause ) && get_option( $pause ), 'pause remains effective during work in the same sample' );
+    update_option( $pause, 0 );
+    $swap = static function( $sql ) use ( $wpdb, $marker, $id ) {
+        if ( strpos( $sql, 'INSERT INTO ' . $wpdb->options ) === 0 && strpos( $sql, 'm.option_id=' ) !== false ) {
+            delete_option( $marker );
+            update_option( $marker, [ $id ] );
+        }
+        return $sql;
+    };
+    add_filter( 'query', $swap );
+    try { $late = $admin( 'pause_sample', $now_pause ); }
+    finally { remove_filter( 'query', $swap ); }
+    $check( is_wp_error( $late ) && !get_option( $pause ), 'replacement during pause write keeps its own settings' );
+} finally { GML_Atomic_Option_Lock::release( GML_Queue_Processor::LOCK_OPTION, $owner ); }
+$wpdb->delete( $queue, [ 'id'=>$id ] );
 foreach ( $before as $key=>$value ) { if ( $value === null ) delete_option( $key ); else update_option( $key, $value ); }
 gml_db_assert( !$GLOBALS['gml_test_http_calls'], 'no external HTTP calls' );
 gml_db_assert( !$errors, 'retry and explicit concurrency boundaries' );

@@ -103,9 +103,16 @@ class GML_Translation_Queue_Scope {
         $state['reason'] = $reason;
         $state['valid'] = $reason === '';
         $state['paused'] = self::sample_paused();
+        // Pause is allowed during provider I/O. Its identity must survive
+        // progress in this registration, but not deletion and re-registration.
+        $state['pause_snapshot'] = self::pause_snapshot( $registration, $raw );
         $state['snapshot'] = hash( 'sha256', serialize( [ $registration, $raw, $rows, self::current_source(), self::enabled_languages(),
             self::normal_enabled(), (bool) get_option( 'gml_translation_paused', false ), $state['paused'] ] ) );
         return $state;
+    }
+
+    public static function pause_snapshot( $registration, $raw ) {
+        return hash( 'sha256', serialize( [ 'pause', $registration, $raw ] ) );
     }
 
     public static function sample_paused() {
