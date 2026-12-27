@@ -96,6 +96,7 @@ final class GML_Manual_Translation {
 
     public static function leased_request( &$job = null ) {
         $pending = self::pending_id_from_storage( $job );
+        if ( is_wp_error( $pending ) ) return $pending;
         // A new owner cannot tell whether the previous provider received an
         // interrupted dispatch. Require review instead of submitting it again.
         if ( $pending && ( $job['state'] ?? '' ) === 'generating' ) {

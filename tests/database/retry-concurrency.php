@@ -81,6 +81,25 @@ $check( true === $result && $get( $id )->status === 'failed' && (int) $get( $id 
 $wpdb->delete( $queue, [ 'id'=>$id ] );
 delete_option( $marker );
 update_option( 'gml_source_lang', 'en' );
+// Malformed active job must not be coerced to a live queue ID.
+list( $id, $row ) = $make();
+$wpdb->update( $queue, [ 'status'=>'processing', 'attempts'=>1 ], [ 'id'=>$id ] );
+foreach ( [ [ 'id'=>$id . 'x', 'expires'=>time()+60 ], [ 'id'=>$id, 'expires'=>'invalid' ] ] as $invalid ) {
+    $bad = [ 'state'=>'generating' ] + $invalid;
+    update_option( $job, $bad, false );
+    $lease = GML_Atomic_Option_Lock::acquire( GML_Queue_Processor::LOCK_OPTION, 30 );
+    try {
+        $read = $lease ? GML_Manual_Translation::leased_request( $seen ) : false;
+        $check( is_wp_error( $read ) && $read->get_error_code() === 'manual_job_read'
+            && get_option( $job ) === $bad && $get( $id )->status === 'processing' && (int) $get( $id )->attempts === 1,
+            'unreadable generating metadata leaves job and queue untouched' );
+    } finally {
+        if ( $lease ) GML_Atomic_Option_Lock::release( GML_Queue_Processor::LOCK_OPTION, $lease );
+        $wpdb->update( $queue, [ 'status'=>'processing', 'attempts'=>1 ], [ 'id'=>$id ] );
+    }
+}
+delete_option( $job );
+$wpdb->delete( $queue, [ 'id'=>$id ] );
 $worker = new GML_Interleaved_Worker();
 foreach ( [ 'schedule', 'dispatch_write', 'disabled', 'stale_job', 'human', 'human_existing', 'expired', 'save_job', 'save_queue', 'interrupted', 'legacy_interrupted', 'cold_config', 'candidate_disabled', 'replaced_error' ] as $case ) {
     update_option( 'gml_languages', $langs );
