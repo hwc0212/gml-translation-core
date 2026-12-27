@@ -52,6 +52,10 @@ final class GML_Manual_Translation {
         $job=self::job();
         return in_array($job['state']??'',['accepted','generating','waiting'],true) && ($job['expires']??0)>time() ? (int)($job['id']??0) : 0;
     }
+    private static function valid_integer( $value ) {
+        return is_int( $value ) || ( is_string( $value ) && (string) (int) $value === $value );
+    }
+
     /** Read accepted work after acquiring the provider lease; request caches may be stale. */
     public static function pending_id_from_storage( &$job = null ) {
         $job = [];
@@ -62,7 +66,7 @@ final class GML_Manual_Translation {
         $job = @unserialize( $raw, [ 'allowed_classes' => false ] );
         if ( ! is_array( $job ) ) return new WP_Error( 'manual_job_read', 'The current explicit AI request metadata is unreadable.' );
         if ( ! in_array( $job['state'] ?? '', [ 'accepted', 'generating', 'waiting' ], true ) ) return 0;
-        if ( ! is_numeric( $job['id'] ?? null ) || ! is_numeric( $job['expires'] ?? null ) || (int) $job['id'] < 1 ) {
+        if ( ! self::valid_integer( $job['id'] ?? null ) || ! self::valid_integer( $job['expires'] ?? null ) || (int) $job['id'] < 1 ) {
             return new WP_Error( 'manual_job_read', 'The current explicit AI request metadata is incomplete.' );
         }
         return (int) $job['expires'] > time() ? (int) $job['id'] : 0;
@@ -78,7 +82,10 @@ final class GML_Manual_Translation {
                 ON q.id=%d AND q.status IN ('pending','processing')
              SET o.option_value=%s, q.status='failed', q.attempts=3, q.error_message=%s, q.processed_at=%s
              WHERE o.option_name=%s AND BINARY o.option_value=BINARY %s",
-            (int) $job['id'], maybe_serialize( $next ), '[manual_conflict] Explicit request expired or changed. Review before retrying.',
+            (int) $job['id'], maybe_serialize( $next ),
+            $reason === 'manual_interrupted'
+                ? '[manual_interrupted] Previous provider outcome unknown. Review before retrying.'
+                : '[manual_conflict] Explicit request expired, changed or could not be saved. Review before retrying.',
             current_time( 'mysql' ), self::JOB, maybe_serialize( $job )
         ) );
         if ( ! $changed ) return false;
@@ -89,6 +96,14 @@ final class GML_Manual_Translation {
 
     public static function leased_request( &$job = null ) {
         $pending = self::pending_id_from_storage( $job );
+        // A new owner cannot tell whether the previous provider received an
+        // interrupted dispatch. Require review instead of submitting it again.
+        if ( $pending && ( $job['state'] ?? '' ) === 'generating' ) {
+            if ( ! self::retire_request( $job, 'manual_interrupted' ) ) {
+                return new WP_Error( 'manual_job_write', 'The interrupted explicit request could not be closed safely.' );
+            }
+            return 0;
+        }
         if ( $pending === 0 && in_array( $job['state'] ?? '', [ 'accepted', 'generating', 'waiting' ], true ) ) {
             if ( ! self::retire_request( $job, 'manual_expired' ) ) {
                 return new WP_Error( 'manual_job_write', 'The expired explicit request could not be closed safely.' );
@@ -124,9 +139,12 @@ final class GML_Manual_Translation {
             if(!in_array($snapshot['queue']['target_lang'],GML_Language_Utils::enabled_local_target_codes(),true)) return new WP_Error('language_disabled','This local language is disabled.');
             global $wpdb;
             if ( ! self::transaction_available() ) return new WP_Error('transaction_unavailable','Transactional storage is required.');
+            if ( ! GML_Queue_Processor::ensure_scheduled() ) {
+                return new WP_Error( 'schedule_failed', 'WordPress could not schedule this request. The queue item was not changed.' );
+            }
             if($wpdb->query('START TRANSACTION')===false) return new WP_Error('transaction_unavailable','Could not begin the request.');
             $fresh=self::snapshot($id,true);
-            if(!$fresh || !hash_equals((string)$expected,self::token($fresh))
+            if(!$fresh || !hash_equals((string)$expected,self::token($fresh)) || ! self::pair_current( $fresh )
                 || ! GML_Atomic_Option_Lock::refresh( GML_Queue_Processor::LOCK_OPTION, $lock, 30 ) ) {
                 $wpdb->query('ROLLBACK');
                 return new WP_Error('source_conflict','The source or translation changed. Refresh and review it again.');
@@ -143,32 +161,55 @@ final class GML_Manual_Translation {
             wp_cache_delete('notoptions','options');
             wp_cache_delete('alloptions','options');
             wp_schedule_single_event(time()+1,GML_Queue_Processor::CRON_HOOK);
-            GML_Queue_Processor::ensure_scheduled();
             GML_Translation_Activity::record('manual_requested',['queue_id'=>(int)$id,'actor'=>get_current_user_id()]);
             return ['id'=>(int)$id,'state'=>'accepted'];
         } finally { GML_Atomic_Option_Lock::release(GML_Queue_Processor::LOCK_OPTION,$lock); }
     }
 
-    public static function set_state($id,$state,array $extra=[]) {
-        $job=self::job();
-        if((int)($job['id']??0)!==(int)$id) return;
-        $job=array_merge($job,$extra,['state'=>$state,'updated_at'=>time()]);
-        update_option(self::JOB,$job,false);
+    /** Retained for integrations using the previous helper. */
+    public static function set_state( $id, $state, array $extra = [] ) {
+        $job = self::job();
+        if ( (int) ( $job['id'] ?? 0 ) === (int) $id ) self::transition( $job, $state, $extra );
+    }
+
+    /** A queue ID can be reused. Advance only the exact job read under the lease. */
+    public static function transition( array $job, $state, array $extra = [] ) {
+        global $wpdb;
+        $next = array_merge( $job, $extra, [ 'state'=>$state, 'updated_at'=>time() ] );
+        if ( 1 !== $wpdb->query( $wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value=%s WHERE option_name=%s AND BINARY option_value=BINARY %s",
+            maybe_serialize( $next ), self::JOB, maybe_serialize( $job )
+        ) ) ) return false;
+        wp_cache_delete( self::JOB, 'options' );
+        wp_cache_delete( 'alloptions', 'options' );
+        return $next;
+    }
+
+    /** Recheck local routing against storage while the mutation transaction is open. */
+    private static function pair_current( array $snapshot ) {
+        global $wpdb;
+        $keys = [ 'gml_languages', 'gml_source_lang', GML_Translation_State::AI_OPTION,
+            GML_Translation_State::MULTILINGUAL_OPTION, GML_Translation_State::LEGACY_OPTION ];
+        $rows = $wpdb->get_results( $wpdb->prepare(
+            "SELECT option_name,option_value FROM {$wpdb->options} WHERE option_name IN (%s,%s,%s,%s,%s) FOR UPDATE", $keys
+        ), OBJECT_K );
+        if ( $wpdb->last_error !== '' || ! is_array( $rows ) ) return false;
+        foreach ( $keys as $key ) {
+            $value = get_option( $key, null );
+            if ( ( $rows[$key]->option_value ?? null ) !== ( $value === null ? null : (string) maybe_serialize( $value ) ) ) return false;
+        }
+        return GML_Translation_State::multilingual_enabled() && GML_Translation_State::ai_translation_enabled()
+            && GML_Translation_Queue_Scope::matches_source( $snapshot['queue'] )
+            && in_array( $snapshot['queue']['target_lang'], GML_Language_Utils::enabled_local_target_codes(), true );
     }
 
     /** Existing auto/manual/held text gets a candidate, never an implicit overwrite. */
-    public static function accept_result($item,$text,&$candidate_only=false) {
+    public static function accept_result($item,$text,&$candidate_only=false,$expected=null) {
         $candidate_only = false;
         $id=(int)$item->id;
         $pending = self::pending_id_from_storage( $job );
-        // Never retire only the option. If a queue write then failed, crash
-        // recovery could otherwise re-dispatch the explicit item as ordinary work.
-        if ( $pending !== $id ) {
-            if ( $pending === 0 && (int) ( $job['id'] ?? 0 ) === $id && ( $job['state'] ?? '' ) === 'generating' ) {
-                self::retire_request( $job, 'manual_expired' );
-            }
-            return false;
-        }
+        if ( ! is_array( $expected ) || empty( $expected['dispatch'] ) ) return false;
+        if ( $pending !== $id || $job !== $expected ) return false;
         $snapshot=self::snapshot($id);
         if(!$snapshot || !GML_Translation_Queue_Scope::matches_source( $snapshot['queue'] )
             || !hash_equals((string)($job['snapshot']??''),self::token($snapshot))) {
@@ -179,6 +220,7 @@ final class GML_Manual_Translation {
             self::retire_request( $job, 'translation_contamination' );
             return false;
         }
+        if ( ! self::transaction_available() ) return false;
         if(!empty($snapshot['tm'])) {
             global $wpdb;
             $name='gml_translation_candidate_'.$id;
@@ -193,11 +235,11 @@ final class GML_Manual_Translation {
             }
             // A candidate and its review markers must become visible together.
             // A stale or partial write must never fall through to "completed".
-            if ( ! self::transaction_available() || $wpdb->query( 'START TRANSACTION' ) === false ) return false;
+            if ( $wpdb->query( 'START TRANSACTION' ) === false ) return false;
             $committed = false;
             try {
                 $fresh = self::snapshot( $id, true );
-                if ( ! $fresh || ! hash_equals( $job['snapshot'], self::token( $fresh ) )
+                if ( ! $fresh || ! hash_equals( $job['snapshot'], self::token( $fresh ) ) || ! self::pair_current( $fresh )
                     || self::pending_id_from_storage( $current ) !== $id || $current !== $job ) return false;
                 $candidate = [ 'text'=>$text, 'snapshot'=>$job['snapshot'], 'created_at'=>time() ];
                 $next = array_merge( $job, [ 'state'=>'candidate', 'candidate'=>$text, 'updated_at'=>time() ] );
@@ -220,17 +262,26 @@ final class GML_Manual_Translation {
                 foreach ( [ $name, self::JOB, 'notoptions', 'alloptions' ] as $key ) wp_cache_delete( $key, 'options' );
             }
         }
-        $guard=static function() use($id,$job) {
-            $now=self::snapshot($id,true);
-            return $now && hash_equals($job['snapshot'],self::token($now)) && self::pending_id_from_storage() === $id;
+        // Close the exact job and claim inside the existing missing-only TM
+        // transaction. A failed insert or invalidation rolls all three back.
+        $guard = static function() use ( $id, $job ) {
+            global $wpdb;
+            if ( (string) $wpdb->get_var( 'SELECT @@in_transaction' ) !== '1' ) return false;
+            $now = self::snapshot( $id, true );
+            return $now && hash_equals( $job['snapshot'], self::token( $now ) ) && self::pair_current( $now )
+                && self::pending_id_from_storage( $current ) === $id && $current === $job
+                && self::transition( $job, 'saved' )
+                && 1 === $wpdb->update( $wpdb->prefix.'gml_queue', [
+                    'status'=>'completed', 'processed_at'=>current_time('mysql'), 'error_message'=>null,
+                ], [ 'id'=>$id, 'status'=>'processing' ] );
         };
-        $saved=GML_Translation_Memory::insert_missing_batch([array_merge($snapshot['queue'],['translated_text'=>$text,'status'=>'auto'])],$guard);
-        if(!$saved || (int)$saved['inserted']!==1) {
-            self::retire_request( $job, 'write_conflict' );
-            return false;
+        try {
+            $saved = GML_Translation_Memory::insert_missing_batch( [ array_merge( $snapshot['queue'], [ 'translated_text'=>$text, 'status'=>'auto' ] ) ], $guard );
+            return $saved && (int) $saved['inserted'] === 1;
+        } finally {
+            wp_cache_delete( self::JOB, 'options' );
+            wp_cache_delete( 'alloptions', 'options' );
         }
-        self::set_state($id,'saved');
-        return true;
     }
 
     public static function save_manual($id,$expected,$text,$release_hold=false) {

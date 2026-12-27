@@ -51,16 +51,19 @@ class GML_Translation_Queue_Scope {
         return array_values( $ids );
     }
 
-    public static function sample_options_current( $locking = false ) {
+    public static function sample_options_current( $locking = false, &$registration = null ) {
         global $wpdb;
         $keys = [ GML_Queue_Processor::SAMPLE_OPTION, self::NORMAL_OPTION, self::SAMPLE_PAUSED_OPTION,
             'gml_translation_paused', 'gml_source_lang', 'gml_languages', GML_Queue_Processor::CIRCUIT_OPTION ];
         if ( $locking ) $keys[] = GML_Queue_Processor::LOCK_OPTION;
         $placeholders = implode( ',', array_fill( 0, count( $keys ), '%s' ) );
         $rows = $wpdb->get_results( $wpdb->prepare(
-            "SELECT option_name,option_value FROM {$wpdb->options} WHERE option_name IN ($placeholders)" . ( $locking ? ' FOR UPDATE' : '' ), $keys
+            "SELECT option_name,option_value,option_id FROM {$wpdb->options} WHERE option_name IN ($placeholders)" . ( $locking ? ' FOR UPDATE' : '' ), $keys
         ), OBJECT_K );
         if ( $wpdb->last_error !== '' || ! is_array( $rows ) ) return false;
+        // The same queue IDs may be released and registered again without
+        // changing their timestamps. Bind confirmations to this marker row.
+        $registration = $rows[GML_Queue_Processor::SAMPLE_OPTION]->option_id ?? null;
         foreach ( $keys as $key ) {
             $value = get_option( $key, null );
             if ( ( $rows[$key]->option_value ?? null ) !== ( $value === null ? null : (string) maybe_serialize( $value ) ) ) return false;
@@ -78,7 +81,7 @@ class GML_Translation_Queue_Scope {
         $ids = self::sample_ids();
         if ( ! $ids ) { $state['reason'] = 'invalid_ids'; return $state; }
         $state['reason'] = 'read_failed';
-        if ( ! self::sample_options_current( $locking ) ) return $state;
+        if ( ! self::sample_options_current( $locking, $registration ) || ! $registration ) return $state;
         $rows = $wpdb->get_results( "SELECT id,source_lang,target_lang,status,attempts,source_hash,context_type,priority,created_at,processed_at FROM {$wpdb->prefix}gml_queue WHERE id IN ("
             . implode( ',', $ids ) . ') ORDER BY id' . ( $locking ? ' FOR UPDATE' : '' ), ARRAY_A );
         if ( ! is_array( $rows ) || $wpdb->last_error !== '' ) return $state;
@@ -100,7 +103,7 @@ class GML_Translation_Queue_Scope {
         $state['reason'] = $reason;
         $state['valid'] = $reason === '';
         $state['paused'] = self::sample_paused();
-        $state['snapshot'] = hash( 'sha256', serialize( [ $raw, $rows, self::current_source(), self::enabled_languages(),
+        $state['snapshot'] = hash( 'sha256', serialize( [ $registration, $raw, $rows, self::current_source(), self::enabled_languages(),
             self::normal_enabled(), (bool) get_option( 'gml_translation_paused', false ), $state['paused'] ] ) );
         return $state;
     }

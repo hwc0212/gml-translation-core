@@ -85,7 +85,7 @@ class GML_Translation_Controls {
         $paused = GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION;
         $global = 'gml_translation_paused';
         $reason = 'gml_translation_pause_reason';
-        $keys = [ $marker, $normal, $paused, $global, $reason, 'notoptions', 'alloptions' ];
+        $keys = [ $marker, $normal, $paused, $global, $reason, GML_Manual_Translation::JOB, 'notoptions', 'alloptions' ];
         $changed = new WP_Error( 'sample_changed', 'The retry sample or its settings changed. Refresh and review the current sample.' );
         $failed = new WP_Error( 'sample_write_failed', 'The retry sample could not be updated safely. Check database health and reload.' );
         $transaction = false;
@@ -122,9 +122,13 @@ class GML_Translation_Controls {
             if ( ! hash_equals( $sample['snapshot'], $fresh['snapshot'] ) || ! GML_Atomic_Option_Lock::refresh( $lock, $lease, 30 ) ) return $changed;
             if ( $restore ) {
                 $pending = GML_Manual_Translation::pending_id_from_storage( $job );
-                if ( is_wp_error( $pending ) || ( in_array( $job['state'] ?? '', [ 'accepted', 'generating', 'waiting' ], true )
-                    && in_array( (int) $job['id'], $fresh['unfinished'], true ) ) ) {
-                    return new WP_Error( 'sample_busy', 'An explicit translation request needs review before releasing this sample.' );
+                if ( is_wp_error( $pending ) ) return $pending;
+                if ( in_array( $job['state'] ?? '', [ 'accepted', 'generating', 'waiting' ], true )
+                    && in_array( (int) $job['id'], $fresh['unfinished'], true ) ) {
+                    if ( $pending ) return new WP_Error( 'sample_busy', 'An explicit translation request needs review before releasing this sample.' );
+                    // A paused site may never run the worker to retire an expired
+                    // request. Close only this job, in the same release transaction.
+                    if ( ! GML_Manual_Translation::transition( $job, 'failed', [ 'error'=>'manual_expired' ] ) ) return $failed;
                 }
                 $ids = $fresh['unfinished'];
                 // Preserve the original attempts, prior diagnostic, translations and terminal rows.

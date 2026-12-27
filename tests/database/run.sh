@@ -68,6 +68,8 @@ expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/legacy-retry.php"
 expected_scenarios=$((expected_scenarios + 1))
 run_scenario php "$ROOT/explicit-integrity.php"
+expected_scenarios=$((expected_scenarios + 1))
+run_scenario php "$ROOT/retry-concurrency.php"
 run_scenario php "$ROOT/memory-missing-only.php"
 run_scenario php "$ROOT/manifest-queue-gap.php"
 run_scenario php "$ROOT/memory-missing-concurrency.php" prepare
