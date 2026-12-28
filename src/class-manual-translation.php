@@ -14,7 +14,15 @@ final class GML_Manual_Translation {
             FROM $m m INNER JOIN $s s ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
             WHERE s.source_hash=%s ORDER BY m.id".($locking?' FOR UPDATE':''),$queue['source_hash']),ARRAY_A);
         if(!$refs || $wpdb->last_error!=='') return [];
-        foreach($refs as $ref) if($ref['discovery_state']!=='complete' || (int)$ref['global_generation']!==GML_Resource_Manifest_Manager::global_generation()) return [];
+        // A provider round trip can outlive the global inventory version cached by WordPress.
+        $generation = $wpdb->get_var( $wpdb->prepare(
+            "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s" . ( $locking ? ' FOR UPDATE' : '' ),
+            GML_Resource_Manifest_Manager::GLOBAL_OPTION
+        ) );
+        if ( $wpdb->last_error !== '' || ( $generation !== null && ! self::valid_integer( $generation ) ) ) return [];
+        foreach ( $refs as $ref ) {
+            if ( $ref['discovery_state'] !== 'complete' || (int) $ref['global_generation'] !== max( 1, (int) $generation ) ) return [];
+        }
         $tm=$wpdb->get_row($wpdb->prepare("SELECT * FROM {$wpdb->prefix}gml_index WHERE source_hash=%s AND source_lang=%s AND target_lang=%s".($locking?' FOR UPDATE':''),$queue['source_hash'],$queue['source_lang'],$queue['target_lang']),ARRAY_A);
         if($wpdb->last_error!=='') return [];
         return ['queue'=>$queue,'resources'=>$refs,'tm'=>$tm];
@@ -152,7 +160,7 @@ final class GML_Manual_Translation {
             }
             $saved=$wpdb->update($wpdb->prefix.'gml_queue',['status'=>'pending','attempts'=>0,'priority'=>1000],['id'=>(int)$id]);
             if($saved===false) { $wpdb->query('ROLLBACK'); return new WP_Error('queue_write','The request could not be saved.'); }
-            $job=['id'=>(int)$id,'state'=>'accepted','snapshot'=>$expected,'requested_at'=>time(),'expires'=>time()+1800,'actor'=>get_current_user_id()];
+            $job=['id'=>(int)$id,'state'=>'accepted','request_id'=>wp_generate_uuid4(),'snapshot'=>$expected,'requested_at'=>time(),'expires'=>time()+1800,'actor'=>get_current_user_id()];
             $written=$wpdb->query($wpdb->prepare("INSERT INTO {$wpdb->options} (option_name,option_value,autoload) VALUES (%s,%s,'no') ON DUPLICATE KEY UPDATE option_value=VALUES(option_value),autoload='no'",self::JOB,maybe_serialize($job)));
             if($written===false || $wpdb->query('COMMIT')===false) {
                 $wpdb->query('ROLLBACK');
@@ -163,7 +171,7 @@ final class GML_Manual_Translation {
             wp_cache_delete('alloptions','options');
             wp_schedule_single_event(time()+1,GML_Queue_Processor::CRON_HOOK);
             GML_Translation_Activity::record('manual_requested',['queue_id'=>(int)$id,'actor'=>get_current_user_id()]);
-            return ['id'=>(int)$id,'state'=>'accepted'];
+            return ['id'=>(int)$id,'state'=>'accepted','request_id'=>$job['request_id']];
         } finally { GML_Atomic_Option_Lock::release(GML_Queue_Processor::LOCK_OPTION,$lock); }
     }
 
@@ -242,7 +250,7 @@ final class GML_Manual_Translation {
                 $fresh = self::snapshot( $id, true );
                 if ( ! $fresh || ! hash_equals( $job['snapshot'], self::token( $fresh ) ) || ! self::pair_current( $fresh )
                     || self::pending_id_from_storage( $current ) !== $id || $current !== $job ) return false;
-                $candidate = [ 'text'=>$text, 'snapshot'=>$job['snapshot'], 'created_at'=>time() ];
+                $candidate = [ 'text'=>$text, 'snapshot'=>$job['snapshot'], 'request_id'=>$job['request_id'] ?? '', 'created_at'=>time() ];
                 $next = array_merge( $job, [ 'state'=>'candidate', 'candidate'=>$text, 'updated_at'=>time() ] );
                 $written = $wpdb->query( $wpdb->prepare(
                     "INSERT INTO {$wpdb->options} (option_name,option_value,autoload) VALUES (%s,%s,'no')
@@ -293,8 +301,19 @@ final class GML_Manual_Translation {
         if(trim($text)==='' || strlen($text)>100000 || GML_Translation_Text::obvious_contamination($snapshot['queue']['source_text'],$text)) return false;
         $guard=static function() use($id,$expected) { $now=self::snapshot($id,true); return $now && hash_equals($expected,self::token($now)); };
         if($snapshot['tm']) {
+            $candidate_name = 'gml_translation_candidate_' . (int) $id;
+            $previous = get_option( $candidate_name, null );
             $saved=GML_Translation_Memory::update_reviewed($snapshot['tm']['id'],$text,GML_Translation_Memory::edit_token($snapshot['tm']),$release_hold,$guard);
-            if($saved) delete_option('gml_translation_candidate_'.(int)$id);
+            if ( $saved && is_array( $previous ) ) {
+                // A later proposal may have been saved since this edit committed.
+                global $wpdb;
+                $wpdb->query( $wpdb->prepare(
+                    "DELETE FROM {$wpdb->options} WHERE option_name=%s AND BINARY option_value=BINARY %s",
+                    $candidate_name, maybe_serialize( $previous )
+                ) );
+                wp_cache_delete( $candidate_name, 'options' );
+                wp_cache_delete( 'alloptions', 'options' );
+            }
             if($saved) self::resolve_queue_error($id);
             return $saved;
         }
@@ -364,7 +383,12 @@ final class GML_Manual_Translation {
         global $wpdb;
         $valid=$wpdb->get_var($wpdb->prepare("SELECT id FROM {$wpdb->prefix}gml_index WHERE source_hash=%s AND source_lang=%s AND target_lang=%s AND status IN ('auto','manual') LIMIT 1",$item->source_hash,$item->source_lang,$item->target_lang));
         if (!$valid) return false;
-        return $wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}gml_queue SET status='completed' WHERE status='failed' AND source_hash=%s AND source_lang=%s AND target_lang=%s AND context_type=%s AND BINARY source_text=BINARY %s",
+        return $wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}gml_queue q SET q.status='completed'
+            WHERE q.status='failed' AND q.source_hash=%s AND q.source_lang=%s AND q.target_lang=%s AND q.context_type=%s
+                AND BINARY q.source_text=BINARY %s
+                AND ( LOCATE('[candidate_ready]',COALESCE(q.error_message,''))<>1 OR NOT EXISTS (
+                    SELECT 1 FROM {$wpdb->options} o WHERE o.option_name=CONCAT('gml_translation_candidate_',q.id)
+                ) )",
             $item->source_hash,$item->source_lang,$item->target_lang,$item->context_type,$item->source_text));
     }
 }

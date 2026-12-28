@@ -55,7 +55,15 @@ class GML_Translation_Queue_Scope {
         global $wpdb;
         $keys = [ GML_Queue_Processor::SAMPLE_OPTION, self::NORMAL_OPTION, self::SAMPLE_PAUSED_OPTION,
             'gml_translation_paused', 'gml_source_lang', 'gml_languages', GML_Queue_Processor::CIRCUIT_OPTION ];
-        if ( $locking ) $keys[] = GML_Queue_Processor::LOCK_OPTION;
+        if ( $locking ) {
+            $keys[] = GML_Queue_Processor::LOCK_OPTION;
+            $keys[] = GML_Translation_State::MULTILINGUAL_OPTION;
+            $keys[] = GML_Translation_State::AI_OPTION;
+            $keys[] = GML_Translation_State::LEGACY_OPTION;
+            $keys[] = 'gml_translation_engine';
+            $credential = GML_Translation_Credentials::option_name( get_option( 'gml_translation_engine', 'gemini' ) );
+            if ( $credential ) $keys[] = $credential;
+        }
         $placeholders = implode( ',', array_fill( 0, count( $keys ), '%s' ) );
         $rows = $wpdb->get_results( $wpdb->prepare(
             "SELECT option_name,option_value,option_id FROM {$wpdb->options} WHERE option_name IN ($placeholders)" . ( $locking ? ' FOR UPDATE' : '' ), $keys

@@ -217,7 +217,14 @@ abstract class GML_Translation_Queue_Processor {
         }
     }
 
-    public function worker_request_guard() { return $this->request_guard(); }
+    public function worker_request_guard() {
+        $reason = $this->request_guard();
+        if ( $reason !== '' || ! $this->slice_manual ) return $reason;
+        // Check immediately before each provider attempt, including internal fallback.
+        $fresh = GML_Manual_Translation::snapshot( $this->slice_manual );
+        return $fresh && hash_equals( (string) ( $this->slice_job['snapshot'] ?? '' ), GML_Manual_Translation::token( $fresh ) )
+            ? '' : 'manual_changed';
+    }
 
     private function process_slice() {
         $manual_id = class_exists('GML_Manual_Translation') ? GML_Manual_Translation::pending_id() : 0;
@@ -796,6 +803,12 @@ abstract class GML_Translation_Queue_Processor {
             'language' => $item->target_lang, 'context' => $item->context_type,
             'attempts' => $attempts,
         ] );
+        if ( $updated === false && $this->slice_manual && $this->slice_job ) {
+            // Do not let finally turn a failed terminal write into another paid dispatch.
+            $dispatch = $this->slice_job;
+            $this->slice_job = [];
+            GML_Manual_Translation::retire_request( $dispatch, 'local_save_failed' );
+        }
         if ( $updated === false && ( $error['code'] ?? '' ) === 'output_limit' ) {
             // Cron has no administrator; the internal circuit performs the pause.
             static::open_circuit( 'Local terminal failure could not be saved; translation remains paused.' );

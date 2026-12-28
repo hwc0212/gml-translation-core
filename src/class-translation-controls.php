@@ -140,6 +140,9 @@ class GML_Translation_Controls {
                 if ( 1 !== $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name=%s AND BINARY option_value=BINARY %s",
                     $marker, maybe_serialize( get_option( $marker ) ) ) ) || false === $wpdb->delete( $wpdb->options, [ 'option_name'=>$paused ] ) ) return $failed;
             } else {
+                // Scheduling invokes third-party hooks. Recheck after locking the current options.
+                if ( ! GML_Translation_State::multilingual_enabled() || ! GML_Translation_State::ai_available()
+                    || GML_Queue_Processor::circuit_is_open() ) return $changed;
                 $ordinary = ! get_option( $global, false ) && GML_Translation_Queue_Scope::normal_enabled();
                 if ( ! self::save_switch( $normal, $ordinary ) || ! self::save_switch( $paused, false ) || ! self::save_switch( $global, false )
                     || false === $wpdb->delete( $wpdb->options, [ 'option_name'=>$reason ] ) ) return $failed;
