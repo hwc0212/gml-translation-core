@@ -1,10 +1,11 @@
 <?php
-/** One bounded preparation; existing queue, lease and TM mutation contract. */
+/** Bounded independent preparations; existing queue, lease and TM mutation contract. */
 if ( ! defined( 'ABSPATH' ) ) exit;
 require_once __DIR__ . '/class-manual-resource-publish.php';
 
 final class GML_Manual_Publish {
     const OPTION = 'gml_manual_publish_guard';
+    const MAX_BATCHES = 4;
     const MAX_RESOURCES = 10;
     const MAX_HASHES = 1000;
     const MAX_TEXT_BYTES = 8192;
@@ -32,6 +33,21 @@ final class GML_Manual_Publish {
         if ( $wpdb->last_error !== '' ) return new WP_Error( 'gml_manual_read', 'Manual protection could not be read. AI requests are blocked until storage can be read safely.' );
         if ( $raw === null ) return null;
         $state = is_string( $raw ) ? @unserialize( $raw, [ 'allowed_classes' => false ] ) : false;
+        if ( ! is_array( $state ) || ( $state['version'] ?? 0 ) !== 3 ) return self::validate_one( $state );
+        $members = $state['batches'] ?? null;
+        if ( ! is_array( $members ) || count( $members ) < 2 || count( $members ) > self::MAX_BATCHES ) return self::invalid_set();
+        $seen = [];
+        foreach ( $members as $id => $one ) {
+            if ( is_wp_error( self::validate_one( $one ) ) || $id !== $one['id'] || ! self::claim( $seen, $one ) ) return self::invalid_set();
+        }
+        return $state;
+    }
+
+    private static function invalid_set() {
+        return new WP_Error( 'gml_manual_registry', 'Invalid or overlapping protection batches. Protection remains active.' );
+    }
+
+    private static function validate_one( $state ) {
         if ( is_array( $state ) && ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::validate( $state );
         if ( ! is_array( $state ) || ( $state['version'] ?? 0 ) !== 1 || ! is_string( $state['id'] ?? null ) || $state['id'] === ''
             || ! is_array( $state['keys'] ?? null ) || ! $state['keys'] || count( $state['keys'] ) > self::MAX_RESOURCES
@@ -48,6 +64,73 @@ final class GML_Manual_Publish {
         foreach ( $state['languages'] as $language ) if ( ! is_string( $language ) || $language === '' || $language !== GML_Language_Utils::normalize_code( $language ) ) return new WP_Error( 'gml_manual_state', 'Invalid protected language.' );
         return $state;
     }
+    /** Only pass validated option snapshots. Singles keep their original representation. */
+    public static function batches( $stored ) {
+        if ( ! is_array( $stored ) ) return [];
+        return $stored['version'] === 3 ? $stored['batches'] : [ $stored['id'] => $stored ];
+    }
+
+    public static function select( $stored, $id ) {
+        if ( is_wp_error( $stored ) ) return $stored;
+        if ( $id === '' && ( $stored['version'] ?? 0 ) !== 3 ) return $stored;
+        $all = self::batches( $stored );
+        if ( is_string( $id ) && isset( $all[$id] ) ) return $all[$id];
+        return new WP_Error( 'gml_manual_selection', 'Select an active batch. Reload the batch list if it has changed.' );
+    }
+
+    private static function claim( array &$seen, array $state ) {
+        $keys = [];
+        if ( $state['version'] === 1 ) {
+            foreach ( $state['objects'] as $id ) $keys[] = 'post:' . $id;
+        } else {
+            foreach ( $state['entries'] as $e ) {
+                if ( $e['kind'] === 'post' ) $keys[] = 'post:' . $e['id'];
+                else {
+                    $keys[] = 'slug:' . $e['taxonomy'] . ':' . $e['slug'];
+                    $keys[] = 'name:' . $e['taxonomy'] . ':' . $e['name'];
+                    if ( $e['id'] ) $keys[] = 'term:' . $e['taxonomy'] . ':' . $e['id'];
+                }
+            }
+        }
+        foreach ( $keys as $key ) {
+            if ( isset( $seen[$key] ) ) return false;
+            $seen[$key] = true;
+        }
+        return true;
+    }
+
+    public static function can_add( $stored, array $proposed ) {
+        if ( is_wp_error( $stored ) ) return $stored;
+        $all = self::batches( $stored );
+        if ( count( $all ) >= self::MAX_BATCHES ) return new WP_Error( 'gml_manual_capacity', 'The active batch limit has been reached.' );
+        $seen = [];
+        foreach ( $all as $one ) if ( ! self::claim( $seen, $one ) ) return self::invalid_set();
+        return self::claim( $seen, $proposed ) ? true : new WP_Error( 'gml_manual_duplicate', 'This resource or planned category already belongs to a protection batch.' );
+    }
+
+    /** @internal Caller holds the current option FOR UPDATE inside the existing fenced transaction. */
+    public static function change_locked( $stored, $id, $next ) {
+        global $wpdb;
+        if ( is_wp_error( $stored ) || (int) $wpdb->get_var( 'SELECT @@in_transaction' ) !== 1 ) return false;
+        $all = self::batches( $stored );
+        if ( $id === '' ) {
+            if ( ! $next || isset( $all[$next['id']] ) || true !== self::can_add( $stored, $next ) ) return false;
+        } elseif ( ! isset( $all[$id] ) || ( $next && $next['id'] !== $id ) ) return false;
+        if ( $next === null ) unset( $all[$id] );
+        else {
+            if ( is_wp_error( self::validate_one( $next ) ) ) return false;
+            $all[$next['id']] = $next;
+        }
+        $seen = [];
+        foreach ( $all as $one ) if ( ! self::claim( $seen, $one ) ) return false;
+        $value = count( $all ) > 1 ? [ 'version' => 3, 'batches' => $all ] : reset( $all );
+        if ( $stored === null ) return $wpdb->insert( $wpdb->options, [ 'option_name' => self::OPTION, 'option_value' => serialize( $value ), 'autoload' => 'no' ] ) === 1;
+        $where = [ 'option_name' => self::OPTION, 'option_value' => serialize( $stored ) ];
+        if ( ! $all ) return $wpdb->delete( $wpdb->options, $where ) === 1;
+        if ( $value === $stored ) return true;
+        return $wpdb->update( $wpdb->options, [ 'option_value' => serialize( $value ), 'autoload' => 'no' ], $where ) === 1;
+    }
+
     private static function baseline_sql( $state, $alias ) {
         global $wpdb;
         if ( self::scope( $state ) !== 'new_assets' || ! $state['baseline_hashes'] ) return '';
@@ -58,6 +141,11 @@ final class GML_Manual_Publish {
         $state = $state ?? self::state();
         if ( is_wp_error( $state ) || ( $state && isset( $state['scope_fault'] ) ) ) return ' AND 1=0';
         if ( ! $state ) return '';
+        if ( $state['version'] === 3 ) {
+            $sql = '';
+            foreach ( $state['batches'] as $one ) $sql .= self::exclusion_sql( $alias, $one );
+            return $sql;
+        }
         if ( ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::exclusion_sql( $state, $alias );
         $alias = preg_match( '/^[a-z][a-z0-9_]*$/D', $alias ) ? $alias : 'q';
         $hashes = self::protected_hashes( $state ); $objects = implode( ',', array_map( 'absint', $state['objects'] ) );
@@ -67,7 +155,6 @@ final class GML_Manual_Publish {
                 WHERE gml_mp_s.source_hash=$alias.source_hash AND gml_mp_m.resource_type IN ('post','role') AND gml_mp_m.object_id IN ($objects)" . self::baseline_sql( $state, 'gml_mp_s' ) . ')';
     }
     public static function blocked_hashes( array $hashes, $subject = null ) {
-        global $wpdb;
         $hashes = array_values( array_unique( $hashes ) ); if ( ! $hashes ) return [];
         $captured = GML_Manual_Resource_Publish::request_blocked( $hashes, $subject );
         $available = array_values( array_diff( $hashes, $captured ) );
@@ -76,9 +163,17 @@ final class GML_Manual_Publish {
         return array_values( array_unique( array_merge( $captured, $active_blocked ) ) );
     }
     private static function blocked_current_hashes( array $hashes, $subject = null ) {
-        global $wpdb;
         $state = self::state(); if ( is_wp_error( $state ) || ( $state && isset( $state['scope_fault'] ) ) ) return $hashes;
-        if ( ! $state ) return [];
+        $blocked = [];
+        foreach ( self::batches( $state ) as $one ) {
+            if ( isset( $one['scope_fault'] ) ) return $hashes;
+            $blocked = array_merge( $blocked, self::blocked_one( $one, $hashes, $subject ) );
+        }
+        return array_values( array_unique( $blocked ) );
+    }
+
+    private static function blocked_one( array $state, array $hashes, $subject ) {
+        global $wpdb;
         if ( ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::blocked( $state, $hashes, $subject );
         $resource = $subject instanceof GML_Resource_Identity ? $subject : ( $subject !== null ? GML_Resource_Identity::resolve( $subject ) : GML_Resource_Identity::current_public() );
         $protected = self::protected_hashes( $state );
@@ -98,9 +193,16 @@ final class GML_Manual_Publish {
 
     /** Remember observed identities even if a later render removes them. M -> option lock order matches publication writes. */
     public static function observe_resource( $subject, array $hashes, $retain_current = false ) {
-        global $wpdb;
         $state = self::state(); if ( is_wp_error( $state ) ) return $state;
-        if ( ! $state ) return true;
+        foreach ( self::batches( $state ) as $one ) {
+            $result = self::observe_one( $one, $subject, $hashes, $retain_current );
+            if ( is_wp_error( $result ) ) return $result;
+        }
+        return true;
+    }
+
+    private static function observe_one( array $state, $subject, array $hashes, $retain_current ) {
+        global $wpdb;
         if ( ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::observe( $state, $subject, $hashes, $retain_current );
         $resource = $subject instanceof GML_Resource_Identity ? $subject : GML_Resource_Identity::resolve( $subject );
         if ( ! self::selected( $state, $resource ) ) return true;
@@ -114,7 +216,7 @@ final class GML_Manual_Publish {
             $m = GML_Resource_Manifest_Store::manifest_table(); $s = GML_Resource_Manifest_Store::relation_table();
             $wpdb->get_col( $wpdb->prepare( "SELECT id FROM $m WHERE resource_type IN ('post','role') AND object_id=%d ORDER BY id FOR UPDATE", $resource->get_object_id() ) );
             if ( $wpdb->last_error !== '' ) throw new RuntimeException();
-            $current = self::lock_state(); if ( is_wp_error( $current ) ) throw new RuntimeException();
+            $registry = self::lock_state(); $current = self::select( $registry, $state['id'] ); if ( is_wp_error( $current ) ) throw new RuntimeException();
             if ( $current && $current['id'] === $state['id'] && self::selected( $current, $resource ) ) {
                 if ( $retain_current ) {
                     $old = $wpdb->get_col( $wpdb->prepare( "SELECT s.source_hash FROM $s s JOIN $m m ON m.id=s.resource_id AND m.manifest_generation=s.manifest_generation WHERE m.resource_type IN ('post','role') AND m.object_id=%d LIMIT 1001", $resource->get_object_id() ) );
@@ -124,7 +226,7 @@ final class GML_Manual_Publish {
                 $merged = array_values( array_unique( array_merge( $current['hashes'], $hashes ) ) ); sort( $merged );
                 if ( count( $merged ) > self::MAX_HASHES ) $current['scope_fault'] = 'identity_limit';
                 else $current['hashes'] = $merged;
-                if ( false === $wpdb->update( $wpdb->options, [ 'option_value' => serialize( $current ), 'autoload' => 'no' ], [ 'option_name' => self::OPTION ] ) ) throw new RuntimeException();
+                if ( ! self::change_locked( $registry, $current['id'], $current ) ) throw new RuntimeException();
             }
             if ( $own && $wpdb->query( 'COMMIT' ) === false ) throw new RuntimeException();
             wp_cache_delete( self::OPTION, 'options' ); wp_cache_delete( 'notoptions', 'options' );
@@ -150,9 +252,9 @@ final class GML_Manual_Publish {
             || ! in_array( $context, [ 'text', 'attribute', 'seo_title', 'seo_meta' ], true ) || ! in_array( $scope, [ 'new_assets', 'full_page' ], true ) ) return new WP_Error( 'gml_manual_input', 'Choose 1–10 published post resources, a protection scope and one exact plain source text (at most 8192 bytes).' );
         return self::snapshot( [ 'version' => 1, 'id' => '', 'scope' => $scope, 'keys' => $keys, 'objects' => [], 'hashes' => [], 'source' => $source, 'source_hash' => md5( $source ), 'context' => $context ], $translations, false, true );
     }
-    public static function review() {
+    public static function review( $batch = '' ) {
         if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Permission denied.' );
-        $state = self::state();
+        $state = self::select( self::state(), $batch );
         if ( is_array( $state ) && ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::review( $state );
         return $state && ! is_wp_error( $state ) ? self::snapshot( $state ) : $state;
     }
@@ -297,10 +399,10 @@ final class GML_Manual_Publish {
         return self::write( $preview, $expected, true );
     }
 
-    public static function fill( array $translations, $expected ) {
+    public static function fill( array $translations, $expected, $batch = '' ) {
         if ( ! is_string( $expected ) ) return new WP_Error( 'gml_manual_input', 'Invalid preparation snapshot.' );
         if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Permission denied.' );
-        $state = self::state(); if ( ! $state || is_wp_error( $state ) ) return new WP_Error( 'gml_manual_missing', 'No readable preparation exists.' );
+        $state = self::select( self::state(), $batch ); if ( ! $state || is_wp_error( $state ) ) return new WP_Error( 'gml_manual_missing', 'No readable preparation exists.' );
         if ( ( $state['version'] ?? 0 ) === 2 ) return new WP_Error( 'gml_resource_guard_editor', 'Use the current inventory manual editor for resource-level protection.' );
         $preview = self::snapshot( $state, $translations );
         if ( is_wp_error( $preview ) ) return $preview;
@@ -317,16 +419,18 @@ final class GML_Manual_Publish {
         try {
             $mutation = static function() use ( $preview, $expected, $initial, $lease, $wpdb ) {
                 if ( ! self::lock_boundary( $lease ) ) return false;
-                $stored = self::state();
+                $stored = self::select( self::state(), $preview['state']['id'] );
                 if ( is_wp_error( $stored ) || ( $initial ? $stored !== null : ! $stored || $stored['id'] !== $preview['state']['id'] ) ) return false;
                 $translations = []; foreach ( $preview['records'] as $record ) $translations[$record['target_lang']] = $record['translated_text'];
                 $current = self::snapshot( $preview['state'], $translations, true, $initial );
                 if ( is_wp_error( $current ) || ! hash_equals( $current['token'], $expected ) ) return false;
-                $latest = self::lock_state();
+                $registry = self::lock_state();
+                $latest = self::select( $registry, $preview['state']['id'] );
                 if ( is_wp_error( $latest ) || $latest !== $stored ) return false;
                 foreach ( $current['queue'] as $row ) if ( $row['status'] === 'processing' ) return false;
                 $state = $current['state'];
-                if ( ! $initial ) return false !== $wpdb->update( $wpdb->options, [ 'option_value' => serialize( $state ), 'autoload' => 'no' ], [ 'option_name' => self::OPTION ] ); $state['id'] = wp_generate_uuid4(); $state['created_at'] = time(); $state['actor'] = get_current_user_id();
+                if ( ! $initial ) return self::change_locked( $registry, $state['id'], $state );
+                $state['id'] = wp_generate_uuid4(); $state['created_at'] = time(); $state['actor'] = get_current_user_id();
                 return $wpdb->insert( $wpdb->options, [ 'option_name' => self::OPTION, 'option_value' => serialize( $state ), 'autoload' => 'no' ] ) === 1;
             };
             if ( $preview['records'] ) $saved = GML_Translation_Memory::insert_missing_batch( $preview['records'], $mutation );
@@ -344,18 +448,20 @@ final class GML_Manual_Publish {
     }
 
     /** No force release: unresolved live or queued assets keep protection active. */
-    public static function finish( $expected ) {
+    public static function finish( $expected, $batch = '' ) {
         if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Permission denied.' );
-        $active = self::state();
-        if ( is_array( $active ) && ( $active['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::finish( $expected );
-        $review = self::review();
+        $active = self::select( self::state(), $batch );
+        if ( ! is_array( $active ) ) return new WP_Error( 'gml_manual_conflict', 'Select an active protection batch.' );
+        $batch = $active['id'];
+        if ( is_array( $active ) && ( $active['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::finish( $expected, $batch );
+        $review = self::review( $batch );
         if ( ! $review || is_wp_error( $review ) || ! is_string( $expected ) || ! hash_equals( $review['token'], $expected ) ) return new WP_Error( 'gml_manual_conflict', 'Review the current protection before finishing.' );
         $lease = self::boundary(); if ( is_wp_error( $lease ) ) return $lease;
         global $wpdb;
         try {
             if ( ! GML_Resource_Approval::transaction_health( true )['ready'] || (int) $wpdb->get_var( 'SELECT @@in_transaction' ) !== 0 || $wpdb->query( 'START TRANSACTION' ) === false ) return new WP_Error( 'gml_manual_storage', 'Transactional storage is unavailable.' );
             $ok = self::lock_boundary( $lease );
-            $state = self::state();
+            $state = self::select( self::state(), $batch );
             $current = $state && ! is_wp_error( $state ) ? self::snapshot( $state, [], true ) : null;
             $ok = $ok && $current && ! is_wp_error( $current ) && hash_equals( $current['token'], $expected );
             if ( $ok ) {
@@ -363,12 +469,12 @@ final class GML_Manual_Publish {
                     $m = $resource['manifest'];
                     if ( $m['discovery_state'] !== 'complete' || ! hash_equals( $m['source_revision'], $resource['revision'] ) || (int) $m['global_generation'] !== GML_Resource_Manifest_Manager::global_generation() ) $ok = false;
                 }
-                $latest = self::lock_state();
+                $registry = self::lock_state(); $latest = self::select( $registry, $batch );
                 if ( is_wp_error( $latest ) || $latest !== $state ) $ok = false;
                 $needed = $ok ? self::remaining( $current, true ) : [];
                 if ( is_wp_error( $needed ) || $needed ) $ok = false;
             }
-            if ( ! $ok || $wpdb->delete( $wpdb->options, [ 'option_name' => self::OPTION ] ) !== 1 || $wpdb->query( 'COMMIT' ) === false ) {
+            if ( ! $ok || ! self::change_locked( $registry, $batch, null ) || $wpdb->query( 'COMMIT' ) === false ) {
                 $wpdb->query( 'ROLLBACK' );
                 return new WP_Error( 'gml_manual_incomplete', 'Protection kept: current inventory or protected live/queued translations are incomplete or changed. Review the missing-language list. Nothing was resumed or retried.' );
             }

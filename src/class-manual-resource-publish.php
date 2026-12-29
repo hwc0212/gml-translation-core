@@ -5,7 +5,6 @@ if ( ! defined( 'ABSPATH' ) ) exit;
 final class GML_Manual_Resource_Publish {
     private static $registered = false;
     private static $source_lease = '';
-    private static $source_guard = '';
     private static $request_entries = [];
     private static $request_hashes = [];
     private static $request_fault = false;
@@ -92,7 +91,12 @@ final class GML_Manual_Resource_Publish {
     }
     private static function text_nodes( $name, $description ) { return ( new GML_HTML_Parser() )->parse( '<html><body><h1>' . esc_html( $name ) . '</h1><div>' . $description . '</div></body></html>' )['nodes']; }
     private static function node_hashes( array $nodes ) { return array_values( array_unique( array_column( $nodes, 'hash' ) ) ); }
-    private static function invalid_post( $r, $type ) { $t = get_post_type_object( $type ); return ! $r || ! $t || ! $t->public || ! in_array( $type, [ 'post', 'page' ], true ) || $r['post_type'] !== $type || in_array( $r['post_status'], [ 'trash', 'inherit', 'auto-draft' ], true ); }
+    private static function invalid_post( $r, $type ) {
+        $t = get_post_type_object( $type );
+        if ( ! $r || ! $t || ! $t->public || $r['post_type'] !== $type ) return true;
+        if ( $type === 'product' ) return ! class_exists( 'WooCommerce', false ) || $r['post_status'] !== 'publish';
+        return ! in_array( $type, [ 'post', 'page' ], true ) || in_array( $r['post_status'], [ 'trash', 'inherit', 'auto-draft' ], true );
+    }
 
     private static function storage_ready( array $extra = [] ) {
         global $wpdb;
@@ -106,7 +110,6 @@ final class GML_Manual_Resource_Publish {
 
     public static function preview( array $keys, array $plans = [] ) {
         if ( ! current_user_can( 'manage_options' ) ) return self::error( 'forbidden', 'Permission denied.' );
-        if ( GML_Manual_Publish::state() !== null ) return self::error( 'active', 'Review the existing protection before starting another batch.' );
         if ( ! $keys && ! $plans || count( $keys ) + count( $plans ) > GML_Manual_Publish::MAX_RESOURCES ) return self::error( 'input', 'Select 1–10 saved draft/published resources or planned categories.' );
         $entries = []; $seen = [];
         foreach ( $keys as $key ) {
@@ -134,6 +137,8 @@ final class GML_Manual_Resource_Publish {
             $seen['term:' . $p['taxonomy'] . ':' . $p['slug']] = true; $entries[] = $e;
         }
         $state = [ 'version' => 2, 'mode' => 'resources', 'id' => '', 'entries' => $entries, 'hashes' => [] ];
+        $allowed = GML_Manual_Publish::can_add( GML_Manual_Publish::state(), $state );
+        if ( is_wp_error( $allowed ) ) return $allowed;
         return self::snapshot( $state, false, true );
     }
     public static function review( array $s ) { return self::snapshot( $s ); }
@@ -158,6 +163,7 @@ final class GML_Manual_Resource_Publish {
             if ( $wpdb->last_error !== '' ) return self::error( 'read', 'Current inventory could not be read.' );
             if ( $locking && $m ) { $m = $wpdb->get_row( $wpdb->prepare( 'SELECT * FROM ' . GML_Resource_Manifest_Store::manifest_table() . ' WHERE id=%d FOR UPDATE', $m->id ) ); if ( $wpdb->last_error !== '' ) return self::error( 'read', 'Current inventory could not be locked.' ); }
             $ready = $resource && $m && $m->discovery_state === 'complete' && (int) $m->global_generation === $config['generation'] && hash_equals( $m->source_revision, $resource->get_source_revision() );
+            if ( $initial && $e['scope'] === 'new_assets' && ( ! $ready || $row['post_status'] !== 'publish' ) ) return self::error( 'stale', 'A published baseline changed. Review the current inventory.' );
             $resources[] = [ 'entry' => $e, 'row' => $row, 'metadata' => $meta, 'key' => $resource ? $resource->get_key() : '', 'manifest' => $m ? (array) $m : null, 'inventory_current' => (bool) $ready, 'unpublished_unused' => ! $e['started'] && ! $resource ];
         }
         if ( $initial ) { $s['hashes'] = array_keys( $seeds ); sort( $s['hashes'] ); }
@@ -201,7 +207,7 @@ final class GML_Manual_Resource_Publish {
      * Read a page of resource gaps under one non-locking database snapshot.
      * Never run inside a caller's transaction or return the guard, CAS or saved translations.
      */
-    public static function inspect_remaining( $page = 1 ) {
+    public static function inspect_remaining( $page = 1, $batch = '' ) {
         global $wpdb;
         if ( ! current_user_can( 'manage_options' ) ) return self::error( 'forbidden', 'Permission denied.' );
         if ( ! is_int( $page ) || $page < 1 || $page > 1200 ) return self::error( 'page', 'Invalid page.' );
@@ -214,7 +220,7 @@ final class GML_Manual_Resource_Publish {
                 || false === $wpdb->query( 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ' )
                 || false === $wpdb->query( 'START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY' ) ) return $error;
             try {
-                $state = GML_Manual_Publish::state();
+                $state = GML_Manual_Publish::select( GML_Manual_Publish::state(), $batch );
                 if ( is_wp_error( $state ) ) return $error;
                 if ( ( $state['version'] ?? 0 ) !== 2 ) return self::error( 'missing', 'No active resource protection.' );
                 $data = self::snapshot( $state, false, false, $page );
@@ -337,24 +343,25 @@ final class GML_Manual_Resource_Publish {
             if ( ! self::storage_ready() || ! GML_Resource_Approval::transaction_health( true )['ready'] || (int) $wpdb->get_var( 'SELECT @@in_transaction' ) !== 0 || $wpdb->query( 'START TRANSACTION' ) === false ) return self::error( 'storage', 'Transactional storage is required.' );
             if ( ! GML_Manual_Publish::resource_transaction_fence( $lease ) ) { $wpdb->query( 'ROLLBACK' ); return self::error( 'busy', 'The operation lost its lease. Protection was kept.' ); }
             $now = self::snapshot( $preview['state'], true, true ); $stored = GML_Manual_Publish::state( true );
-            $ok = ! is_wp_error( $now ) && $stored === null && hash_equals( $expected, $now['token'] );
-            if ( $ok ) { $s = $now['state']; $s['id'] = wp_generate_uuid4(); $s['created_at'] = time(); $s['actor'] = get_current_user_id(); $ok = $wpdb->insert( $wpdb->options, [ 'option_name' => GML_Manual_Publish::OPTION, 'option_value' => serialize( $s ), 'autoload' => 'no' ] ) === 1; }
+            $ok = ! is_wp_error( $now ) && ! is_wp_error( $stored ) && hash_equals( $expected, $now['token'] );
+            if ( $ok ) { $s = $now['state']; $s['id'] = wp_generate_uuid4(); $s['created_at'] = time(); $s['actor'] = get_current_user_id(); $ok = GML_Manual_Publish::change_locked( $stored, '', $s ); }
             if ( ! $ok || $wpdb->query( 'COMMIT' ) === false ) { $wpdb->query( 'ROLLBACK' ); return self::error( 'conflict', 'Source or protection changed. Nothing was prepared.' ); }
-            self::clear_cache(); return [ 'protected' => true ];
+            self::clear_cache(); return [ 'protected' => true, 'batch' => $s['id'] ];
         } );
     }
-    public static function finish( $expected ) {
+    public static function finish( $expected, $batch = '' ) {
         if ( ! current_user_can( 'manage_options' ) ) return self::error( 'forbidden', 'Permission denied.' );
-        $s = GML_Manual_Publish::state(); if ( ! is_array( $s ) || ( $s['version'] ?? 0 ) !== 2 ) return self::error( 'missing', 'Resource protection is unavailable.' );
+        $s = GML_Manual_Publish::select( GML_Manual_Publish::state(), $batch ); if ( ! is_array( $s ) || ( $s['version'] ?? 0 ) !== 2 ) return self::error( 'missing', 'Resource protection is unavailable.' );
         $review = self::review( $s ); if ( is_wp_error( $review ) || ! is_string( $expected ) || ! hash_equals( $review['token'], $expected ) ) return self::error( 'conflict', 'Review the current source and protection before finishing.' );
         return GML_Manual_Publish::resource_boundary( static function( $lease ) use ( $s, $expected ) {
             global $wpdb;
             if ( ! self::storage_ready() || ! GML_Resource_Approval::transaction_health( true )['ready'] || (int) $wpdb->get_var( 'SELECT @@in_transaction' ) !== 0 || $wpdb->query( 'START TRANSACTION' ) === false ) return self::error( 'storage', 'Transactional storage is required.' );
             if ( ! GML_Manual_Publish::resource_transaction_fence( $lease ) ) { $wpdb->query( 'ROLLBACK' ); return self::error( 'busy', 'The operation lost its lease. Protection was kept.' ); }
-            $now = self::snapshot( $s, true ); $current = GML_Manual_Publish::state( true );
+            $now = self::snapshot( $s, true ); $registry = GML_Manual_Publish::state( true );
+            $current = GML_Manual_Publish::select( $registry, $s['id'] );
             $ok = ! is_wp_error( $now ) && $current === $s && hash_equals( $expected, $now['token'] ) && ! $now['remaining'] && ! $now['unregistered_sources'] && ! isset( $s['scope_fault'] );
             if ( $ok ) foreach ( $now['resources'] as $r ) if ( ! $r['unpublished_unused'] && ! $r['inventory_current'] ) $ok = false;
-            if ( ! $ok || $wpdb->delete( $wpdb->options, [ 'option_name' => GML_Manual_Publish::OPTION ] ) !== 1 || $wpdb->query( 'COMMIT' ) === false ) { $wpdb->query( 'ROLLBACK' ); return self::error( 'incomplete', 'Protection kept: current inventories, source confirmation or live/queued translations are incomplete. Nothing was resumed or retried.' ); }
+            if ( ! $ok || ! GML_Manual_Publish::change_locked( $registry, $s['id'], null ) || $wpdb->query( 'COMMIT' ) === false ) { $wpdb->query( 'ROLLBACK' ); return self::error( 'incomplete', 'Protection kept: current inventories, source confirmation or live/queued translations are incomplete. Nothing was resumed or retried.' ); }
             self::clear_cache(); return true;
         } );
     }
@@ -362,15 +369,24 @@ final class GML_Manual_Resource_Publish {
     public static function capture_request() { self::capture( GML_Resource_Identity::current_public() ); }
     /** A request begun under protection cannot enqueue stale HTML after Finish. */
     public static function capture( $subject ) {
-        $s = GML_Manual_Publish::state(); if ( is_wp_error( $s ) ) { self::$request_fault = true; return; } if ( ! is_array( $s ) || ( $s['version'] ?? 0 ) !== 2 ) return;
+        $all = self::active();
+        if ( is_wp_error( $all ) ) { self::$request_fault = true; return; }
+        foreach ( $all as $s ) self::capture_one( $subject, $s );
+    }
+
+    private static function capture_one( $subject, array $s ) {
         $r = $subject instanceof GML_Resource_Identity ? $subject : GML_Resource_Identity::resolve( $subject );
         self::$request_hashes = array_values( array_unique( array_merge( self::$request_hashes, $s['hashes'] ) ) );
-        if ( count( self::$request_hashes ) > GML_Manual_Publish::MAX_HASHES ) { self::$request_fault = true; self::$request_hashes = array_slice( self::$request_hashes, 0, GML_Manual_Publish::MAX_HASHES ); }
+        $limit = GML_Manual_Publish::MAX_HASHES * GML_Manual_Publish::MAX_BATCHES;
+        if ( count( self::$request_hashes ) > $limit ) { self::$request_fault = true; self::$request_hashes = array_slice( self::$request_hashes, 0, $limit ); }
         $i = self::entry_index( $s, $r );
         if ( is_wp_error( $i ) ) { self::$request_fault = true; return; }
         if ( is_int( $i ) ) {
-            if ( ! isset( self::$request_entries[$r->get_key()] ) && count( self::$request_entries ) >= GML_Manual_Publish::MAX_RESOURCES ) self::$request_fault = true;
-            else self::$request_entries[$r->get_key()] = $s['entries'][$i];
+            if ( ! isset( self::$request_entries[$r->get_key()] ) && count( self::$request_entries ) >= GML_Manual_Publish::MAX_RESOURCES * GML_Manual_Publish::MAX_BATCHES ) self::$request_fault = true;
+            elseif ( isset( self::$request_entries[$r->get_key()] ) ) {
+                $old = self::$request_entries[$r->get_key()]['baseline'];
+                self::$request_entries[$r->get_key()]['baseline'] = array_intersect( $old, $s['entries'][$i]['baseline'] );
+            } else self::$request_entries[$r->get_key()] = $s['entries'][$i];
         }
     }
     public static function request_blocked( array $hashes, $subject = null ) {
@@ -425,7 +441,7 @@ final class GML_Manual_Resource_Publish {
         return $sql . ' AND NOT EXISTS (SELECT 1 FROM ' . GML_Resource_Manifest_Store::relation_table() . ' s JOIN ' . GML_Resource_Manifest_Store::manifest_table() . " m ON m.id=s.resource_id AND m.manifest_generation=s.manifest_generation WHERE s.source_hash=$alias.source_hash AND (" . self::membership_sql( $s, 'm', 's' ) . '))';
     }
     public static function observe( array $s, $subject, array $hashes, $retain_current = false ) {
-        self::capture( $subject );
+        self::capture_one( $subject, $s );
         $resource = $subject instanceof GML_Resource_Identity ? $subject : GML_Resource_Identity::resolve( $subject ); $i = self::entry_index( $s, $resource );
         if ( is_wp_error( $i ) ) return $i; if ( $i === null ) return true;
         return self::record( $s, $i, $hashes, null, $retain_current );
@@ -437,7 +453,8 @@ final class GML_Manual_Resource_Publish {
             $e = $s['entries'][$i];
             if ( $e['kind'] === 'post' ) $wpdb->get_col( $wpdb->prepare( 'SELECT id FROM ' . GML_Resource_Manifest_Store::manifest_table() . " WHERE resource_type IN ('post','role') AND object_id=%d ORDER BY id FOR UPDATE", $e['id'] ) );
             else { $row = self::term_row( $e, true ); if ( is_wp_error( $row ) ) throw new RuntimeException(); }
-            if ( $wpdb->last_error !== '' ) throw new RuntimeException(); $current = GML_Manual_Publish::state( true );
+            if ( $wpdb->last_error !== '' ) throw new RuntimeException(); $registry = GML_Manual_Publish::state( true );
+            $current = GML_Manual_Publish::select( $registry, $s['id'] );
             if ( ! is_array( $current ) || $current['id'] !== $s['id'] || ( $current['version'] ?? 0 ) !== 2 ) throw new RuntimeException();
             $e = $current['entries'][$i];
             if ( $retain_current ) {
@@ -447,35 +464,44 @@ final class GML_Manual_Resource_Publish {
             $hashes = array_values( array_diff( array_unique( $hashes ), $e['baseline'] ) );
             $merged = array_values( array_unique( array_merge( $current['hashes'], $hashes ) ) ); sort( $merged );
             if ( ! self::hashes_valid( $merged ) ) $current['scope_fault'] = 'identity_limit'; else $current['hashes'] = $merged;
-            if ( $entry !== null ) $current['entries'][$i] = $entry;
-            if ( false === $wpdb->update( $wpdb->options, [ 'option_value' => serialize( $current ), 'autoload' => 'no' ], [ 'option_name' => GML_Manual_Publish::OPTION ] ) ) throw new RuntimeException();
+            if ( $entry !== null ) {
+                if ( $current['entries'][$i] !== $s['entries'][$i] ) throw new RuntimeException();
+                $current['entries'][$i] = $entry;
+            }
+            if ( ! GML_Manual_Publish::change_locked( $registry, $current['id'], $current ) ) throw new RuntimeException();
             if ( $own && $wpdb->query( 'COMMIT' ) === false ) throw new RuntimeException(); self::clear_cache();
             return $own && isset( $current['scope_fault'] ) ? self::error( 'limit', 'Source identity limit reached. Protection remains active.' ) : true;
         } catch ( Throwable $error ) { if ( $own ) $wpdb->query( 'ROLLBACK' ); return self::error( 'storage', 'New source protection could not be saved. No translation was queued.' ); }
     }
 
-    private static function source_boundary( array $s ) {
+    // A single native edit can touch several batches. The lease is request-wide.
+    // record() rechecks the owner and entry under lock on every write.
+    private static function source_boundary() {
         if ( self::$source_lease !== '' ) {
-            if ( self::$source_guard !== $s['id'] || ! GML_Atomic_Option_Lock::refresh( GML_Queue_Processor::LOCK_OPTION, self::$source_lease, 300 ) ) return self::error( 'busy', 'The source save lost its lease. Retry after the current operation ends.' );
+            if ( ! GML_Atomic_Option_Lock::refresh( GML_Queue_Processor::LOCK_OPTION, self::$source_lease, 300 ) ) return self::error( 'busy', 'The source save lost its lease. Retry after the current operation ends.' );
             return true;
         }
         if ( ! self::storage_ready() ) return self::error( 'storage', 'Transactional source storage could not be confirmed.' );
         $lease = GML_Manual_Publish::resource_boundary( static function( $token ) { return $token; }, true );
         if ( is_wp_error( $lease ) ) return $lease;
         if ( ! GML_Atomic_Option_Lock::refresh( GML_Queue_Processor::LOCK_OPTION, $lease, 300 ) ) { GML_Atomic_Option_Lock::release( GML_Queue_Processor::LOCK_OPTION, $lease ); return self::error( 'busy', 'The source save lost its lease before starting.' ); }
-        self::$source_lease = $lease; self::$source_guard = $s['id'];
+        self::$source_lease = $lease;
         register_shutdown_function( [ __CLASS__, 'release_source' ] ); return true;
     }
     public static function release_source() {
         if ( self::$source_lease !== '' ) GML_Atomic_Option_Lock::release( GML_Queue_Processor::LOCK_OPTION, self::$source_lease );
-        self::$source_lease = ''; self::$source_guard = '';
+        self::$source_lease = '';
     }
     private static function abort_source( $error ) { wp_die( esc_html( $error->get_error_message() ), 'GML manual protection', [ 'response' => 409 ] ); }
-    private static function active() { $s = GML_Manual_Publish::state(); if ( is_wp_error( $s ) ) return $s; return is_array( $s ) && ( $s['version'] ?? 0 ) === 2 ? $s : null; }
+    private static function active() {
+        $stored = GML_Manual_Publish::state();
+        if ( is_wp_error( $stored ) ) return $stored;
+        return array_filter( GML_Manual_Publish::batches( $stored ), static function( $s ) { return $s['version'] === 2; } );
+    }
     public static function post_data( $data, $postarr, $raw = [], $update = false ) {
-        $s = self::active(); if ( is_wp_error( $s ) ) self::abort_source( $s ); if ( ! $s || empty( $postarr['ID'] ) ) return $data;
-        foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $postarr['ID'] ) {
-            $lease = self::source_boundary( $s ); if ( is_wp_error( $lease ) ) self::abort_source( $lease );
+        $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all || empty( $postarr['ID'] ) ) return $data;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $postarr['ID'] ) {
+            $lease = self::source_boundary(); if ( is_wp_error( $lease ) ) self::abort_source( $lease );
             $row = self::post_row( $e['id'] ); $meta = self::metadata( $e['id'] ); if ( is_wp_error( $row ) || is_wp_error( $meta ) || ! $row ) self::abort_source( self::error( 'read', 'Current source could not be read.' ) );
             $row = array_merge( $row, wp_unslash( $data ) ); if ( in_array( $row['post_status'], [ 'publish', 'future' ], true ) ) $e['started'] = true;
             $nodes = self::nodes_for_post( $row, $meta ); if ( is_wp_error( $nodes ) ) self::abort_source( $nodes );
@@ -485,9 +511,9 @@ final class GML_Manual_Resource_Publish {
     }
     public static function post_transition( $new, $old, $post ) {
         if ( $new === $old || ! $post instanceof WP_Post ) return;
-        $s = self::active(); if ( is_wp_error( $s ) ) self::abort_source( $s ); if ( ! $s ) return;
-        foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $post->ID ) {
-            $lease = self::source_boundary( $s ); if ( is_wp_error( $lease ) ) self::abort_source( $lease );
+        $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all ) return;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $post->ID ) {
+            $lease = self::source_boundary(); if ( is_wp_error( $lease ) ) self::abort_source( $lease );
             if ( in_array( $new, [ 'publish', 'future' ], true ) ) $e['started'] = true;
             $meta = self::metadata( $e['id'] ); if ( is_wp_error( $meta ) ) self::abort_source( $meta );
             $nodes = self::nodes_for_post( (array) $post, $meta ); if ( is_wp_error( $nodes ) ) self::abort_source( $nodes );
@@ -496,29 +522,29 @@ final class GML_Manual_Resource_Publish {
     }
     public static function post_meta_changed( $meta, $object, $key, $value ) {
         if ( ! in_array( $key, [ '_wp_attachment_image_alt', '_thumbnail_id' ], true ) ) return;
-        $s = self::active(); if ( ! is_array( $s ) ) return;
-        foreach ( $s['entries'] as $e ) if ( $e['kind'] === 'post' && ( $e['id'] === (int) $object || ( $key === '_wp_attachment_image_alt' && ( (int) get_post_thumbnail_id( $e['id'] ) === (int) $object || (int) wp_get_post_parent_id( $object ) === $e['id'] || strpos( (string) get_post_field( 'post_content', $e['id'] ), 'wp-image-' . (int) $object ) !== false ) ) ) ) GML_Resource_Manifest_Manager::post_changed( $e['id'] );
+        $all = self::active(); if ( ! is_array( $all ) ) return;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $e ) if ( $e['kind'] === 'post' && ( $e['id'] === (int) $object || ( $key === '_wp_attachment_image_alt' && ( (int) get_post_thumbnail_id( $e['id'] ) === (int) $object || (int) wp_get_post_parent_id( $object ) === $e['id'] || strpos( (string) get_post_field( 'post_content', $e['id'] ), 'wp-image-' . (int) $object ) !== false ) ) ) ) GML_Resource_Manifest_Manager::post_changed( $e['id'] );
     }
     public static function relationship_before( $object, $tt, $taxonomy ) {
-        $s = self::active(); if ( is_wp_error( $s ) ) self::abort_source( $s ); if ( ! $s ) return;
-        foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $object ) {
-            $lease = self::source_boundary( $s ); if ( is_wp_error( $lease ) ) self::abort_source( $lease ); $hashes = [];
+        $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all ) return;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $object ) {
+            $lease = self::source_boundary(); if ( is_wp_error( $lease ) ) self::abort_source( $lease ); $hashes = [];
             foreach ( (array) $tt as $ttid ) { $term = get_term_by( 'term_taxonomy_id', (int) $ttid, $taxonomy ); if ( $term instanceof WP_Term ) $hashes = array_merge( $hashes, self::node_hashes( self::text_nodes( $term->name, $term->description ) ) ); }
             $result = self::record( $s, $i, $hashes ); if ( is_wp_error( $result ) ) self::abort_source( $result );
         }
     }
     public static function relationship_after( $object, $terms, $tt, $taxonomy, $append, $old ) {
-        $s = self::active(); if ( ! is_array( $s ) ) return;
-        foreach ( $s['entries'] as $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $object ) GML_Resource_Manifest_Manager::post_changed( $e['id'] );
+        $all = self::active(); if ( ! is_array( $all ) ) return;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $object ) GML_Resource_Manifest_Manager::post_changed( $e['id'] );
     }
 
     public static function post_meta( $check, $object, $key, $value = null, $last = null ) {
-        if ( $check !== null ) return $check; if ( ! preg_match( '/^(?:_seopress_|_yoast_wpseo_|rank_math_|_gml_seo_)/', (string) $key ) && ! in_array( $key, [ '_wp_attachment_image_alt', '_thumbnail_id' ], true ) ) return $check; $s = self::active(); if ( is_wp_error( $s ) ) self::abort_source( $s ); if ( ! $s ) return $check;
-        foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' ) {
+        if ( $check !== null ) return $check; if ( ! preg_match( '/^(?:_seopress_|_yoast_wpseo_|rank_math_|_gml_seo_)/', (string) $key ) && ! in_array( $key, [ '_wp_attachment_image_alt', '_thumbnail_id' ], true ) ) return $check; $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all ) return $check;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' ) {
             $r = self::post_row( $e['id'] ); if ( is_wp_error( $r ) ) self::abort_source( $r ); if ( ! $r ) continue;
             $attachment = $key === '_wp_attachment_image_alt' && ( (int) get_post_thumbnail_id( $e['id'] ) === (int) $object || (int) wp_get_post_parent_id( $object ) === $e['id'] || strpos( $r['post_content'], 'wp-image-' . (int) $object ) !== false );
             if ( $e['id'] !== (int) $object && ! $attachment ) continue;
-            $lease = self::source_boundary( $s ); if ( is_wp_error( $lease ) ) self::abort_source( $lease );
+            $lease = self::source_boundary(); if ( is_wp_error( $lease ) ) self::abort_source( $lease );
             $nodes = self::text_nodes( '', is_scalar( $value ) ? '<p>' . esc_html( (string) $value ) . '</p>' : '' );
             if ( $key === '_thumbnail_id' ) { $image = self::attachment_html( (int) $value ); if ( is_wp_error( $image ) ) self::abort_source( $image ); $nodes = array_merge( $nodes, ( new GML_HTML_Parser() )->parse( '<html><body>' . $image . '</body></html>' )['nodes'] ); }
             $result = self::record( $s, $i, self::node_hashes( $nodes ) ); if ( is_wp_error( $result ) ) self::abort_source( $result );
@@ -526,37 +552,37 @@ final class GML_Manual_Resource_Publish {
         return $check;
     }
     public static function insert_term( $name, $taxonomy, $args = [] ) {
-        if ( is_wp_error( $name ) ) return $name; $s = self::active(); if ( is_wp_error( $s ) ) return $s; if ( ! $s ) return $name;
+        if ( is_wp_error( $name ) ) return $name; $all = self::active(); if ( is_wp_error( $all ) ) return $all; if ( ! $all ) return $name;
         $slug = isset( $args['slug'] ) && $args['slug'] !== '' ? sanitize_title( $args['slug'] ) : sanitize_title( $name );
-        foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'term' && $e['taxonomy'] === $taxonomy && ( $e['slug'] === $slug || $e['name'] === $name ) ) {
+        foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'term' && $e['taxonomy'] === $taxonomy && ( $e['slug'] === $slug || $e['name'] === $name ) ) {
             if ( $e['id'] || $e['slug'] !== $slug || $e['name'] !== $name || (string) ( $args['description'] ?? '' ) !== $e['description'] ) return self::error( 'term_conflict', 'Category values differ from the protected plan. Review before creating it.' );
-            $lease = self::source_boundary( $s ); if ( is_wp_error( $lease ) ) return $lease;
+            $lease = self::source_boundary(); if ( is_wp_error( $lease ) ) return $lease;
             $row = self::term_row( $e ); if ( is_wp_error( $row ) ) return $row; if ( $row ) return self::error( 'term_exists', 'The planned category already exists. Protection was kept.' );
             $e['started'] = true; $result = self::record( $s, $i, self::node_hashes( self::text_nodes( $name, $e['description'] ) ), $e ); return is_wp_error( $result ) ? $result : $name;
         }
         return $name;
     }
     public static function created_term( $id, $tt, $taxonomy, $args = [] ) {
-        $s = self::active(); if ( is_wp_error( $s ) ) self::abort_source( $s ); if ( ! $s ) return;
-        foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'term' && $e['taxonomy'] === $taxonomy && ! $e['id'] && $e['started'] ) {
+        $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all ) return;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'term' && $e['taxonomy'] === $taxonomy && ! $e['id'] && $e['started'] ) {
             $r = self::term_row( $e ); if ( is_wp_error( $r ) ) self::abort_source( $r );
             if ( $r && (int) $r['term_id'] === (int) $id ) { $e['id'] = (int) $id; $result = self::record( $s, $i, self::node_hashes( self::text_nodes( $r['name'], $r['description'] ) ), $e ); if ( is_wp_error( $result ) ) self::abort_source( $result ); }
         }
     }
     public static function term_data( $data, $id, $taxonomy, $args ) {
-        $s = self::active(); if ( is_wp_error( $s ) ) self::abort_source( $s ); if ( ! $s ) return $data;
-        foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'term' && $e['taxonomy'] === $taxonomy ) {
+        $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all ) return $data;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'term' && $e['taxonomy'] === $taxonomy ) {
             $r = self::term_row( $e ); if ( is_wp_error( $r ) ) self::abort_source( $r ); if ( ! $r || (int) $r['term_id'] !== (int) $id ) continue;
-            $lease = self::source_boundary( $s ); if ( is_wp_error( $lease ) ) self::abort_source( $lease ); $e['id'] = (int) $id; $e['started'] = true;
+            $lease = self::source_boundary(); if ( is_wp_error( $lease ) ) self::abort_source( $lease ); $e['id'] = (int) $id; $e['started'] = true;
             $result = self::record( $s, $i, self::node_hashes( self::text_nodes( $data['name'] ?? $r['name'], $args['description'] ?? $r['description'] ) ), $e ); if ( is_wp_error( $result ) ) self::abort_source( $result );
         }
         return $data;
     }
     public static function term_meta( $check, $id, $key, $value = null, $last = null ) {
-        if ( $check !== null ) return $check; $s = self::active(); if ( is_wp_error( $s ) ) self::abort_source( $s ); if ( ! $s ) return $check;
-        foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'term' ) {
+        if ( $check !== null ) return $check; $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all ) return $check;
+        foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'term' ) {
             $r = self::term_row( $e ); if ( is_wp_error( $r ) ) self::abort_source( $r ); if ( ! $r || (int) $r['term_id'] !== (int) $id ) continue; $e['id'] = (int) $id; $e['started'] = true;
-            $lease = self::source_boundary( $s ); if ( is_wp_error( $lease ) ) self::abort_source( $lease );
+            $lease = self::source_boundary(); if ( is_wp_error( $lease ) ) self::abort_source( $lease );
             $result = self::record( $s, $i, self::node_hashes( self::text_nodes( '', is_scalar( $value ) ? '<p>' . esc_html( (string) $value ) . '</p>' : '' ) ), $e ); if ( is_wp_error( $result ) ) self::abort_source( $result );
         }
         return $check;

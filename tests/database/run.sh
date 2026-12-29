@@ -214,6 +214,8 @@ if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
     expected_scenarios=$((expected_scenarios + 1))
     run_scenario php "$ROOT/cache-proof-capture.php"
     export GML_MANUAL_TEST_BARRIERS="$(mktemp -d)"
+    run_scenario php "$ROOT/manual-publish/batches.php"
+    expected_scenarios=$((expected_scenarios + 1))
     for publication_case in cancel flow queued cas workers inflight late terms permissions fault fields limit provider-busy capture-fault; do
         run_scenario php "$ROOT/manual-publish/first-publication.php" "$publication_case"
         expected_scenarios=$((expected_scenarios + 1))
