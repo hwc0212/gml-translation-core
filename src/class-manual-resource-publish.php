@@ -529,6 +529,12 @@ final class GML_Manual_Resource_Publish {
         $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all ) return;
         foreach ( $all as $s ) foreach ( $s['entries'] as $i => $e ) if ( $e['kind'] === 'post' && $e['id'] === (int) $object ) {
             $lease = self::source_boundary(); if ( is_wp_error( $lease ) ) self::abort_source( $lease ); $hashes = [];
+            // WooCommerce assigns internal flags such as "simple" during save.
+            // Only a real rendered occurrence can make these labels a translatable asset.
+            if ( $e['post_type'] === 'product' && in_array( $taxonomy, [ 'product_type', 'product_visibility' ], true ) ) {
+                $tax = get_taxonomy( $taxonomy );
+                if ( $tax && ! $tax->public && ! $tax->publicly_queryable ) continue;
+            }
             foreach ( (array) $tt as $ttid ) { $term = get_term_by( 'term_taxonomy_id', (int) $ttid, $taxonomy ); if ( $term instanceof WP_Term ) $hashes = array_merge( $hashes, self::node_hashes( self::text_nodes( $term->name, $term->description ) ) ); }
             $result = self::record( $s, $i, $hashes ); if ( is_wp_error( $result ) ) self::abort_source( $result );
         }
