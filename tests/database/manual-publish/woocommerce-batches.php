@@ -26,9 +26,14 @@ foreach ( wp_get_post_terms( $id, [ 'product_type', 'product_visibility' ] ) as 
 gml_db_assert( count( $technical ) >= 2 && in_array( md5( 'simple' ), $technical, true ), 'WooCommerce generated technical flags' );
 gml_db_assert( ! Guard::blocked_hashes( $technical ), 'internal flags do not block identical unrelated source text' );
 gml_db_assert( Guard::blocked_hashes( [ md5( 'Added synthetic specifications.' ) ] ), 'new short description protected' );
+$review = Guard::review();
+gml_db_assert( ! is_wp_error( $review ) && ! $review['unregistered_sources'], 'review after product save has no unregistered internal flags' );
+gml_db_assert( ! array_intersect( $technical, array_column( $review['sources'], 'hash' ) ), 'review and pre-registration agree on technical flags' );
 $label = 'Synthetic visible line';
 wp_set_object_terms( $id, [ $label ], 'product_tag' );
 Resources::release_source();
 gml_db_assert( Guard::blocked_hashes( [ md5( $label ) ] ), 'public tag still protected' );
+$review = Guard::review();
+gml_db_assert( ! is_wp_error( $review ) && ! $review['unregistered_sources'] && in_array( md5( $label ), array_column( $review['sources'], 'hash' ), true ), 'public tag included on review' );
 gml_db_assert( Guard::observe_resource( $resource, [ md5( 'simple' ) ] ) === true && Guard::blocked_hashes( [ md5( 'simple' ) ] ), 'actual new rendered text still protected' );
 gml_db_assert( GML_Translation_State::work_enabled() && ! queue_path() && ! $GLOBALS['gml_test_http_calls'], 'AI enabled without queue work or outgoing HTTP' );

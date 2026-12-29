@@ -411,6 +411,15 @@ class GML_Translation_Content_Crawler {
 		return $body;
 	}
 
+    /** Share the same taxonomy boundary at relationship save and local field extraction.
+     * Displayed text still reaches the normal HTML parser, even if its spelling matches a flag.
+     */
+    public static function internal_product_flag( $type, $taxonomy ) {
+        if ( $type !== 'product' || ! in_array( $taxonomy, [ 'product_type', 'product_visibility' ], true ) ) return false;
+        $tax = get_taxonomy( $taxonomy );
+        return $tax && ! $tax->public && ! $tax->publicly_queryable;
+    }
+
     /** Existing local field extraction only; never fetch a URL or register work. */
     public static function protection_nodes( WP_Post $post ) {
         $reader = new self( false );
@@ -461,6 +470,7 @@ class GML_Translation_Content_Crawler {
 		}
 
 		foreach ( get_object_taxonomies( $post->post_type ) as $taxonomy ) {
+			if ( self::internal_product_flag( $post->post_type, $taxonomy ) ) continue;
 			$terms = get_the_terms( $post->ID, $taxonomy );
 			if ( ! $terms || is_wp_error( $terms ) ) {
 				continue;
