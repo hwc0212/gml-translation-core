@@ -130,10 +130,13 @@ class GML_HTML_Parser {
             $decoded = html_entity_decode( $part, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
             $key = trim( $decoded );
             if ( ! array_key_exists( $key, $safe_replacements ) ) continue;
-            $leading = strlen( $part ) - strlen( ltrim( $part ) );
-            $trailing = strlen( $part ) - strlen( rtrim( $part ) );
-            $part = substr( $part, 0, $leading ) . $safe_replacements[$key]
-                . ( $trailing ? substr( $part, -$trailing ) : '' );
+            // Trim and restore from the same representation. A separator such
+            // as &#32; is whitespace only after decoding. Copy only the two
+            // whitespace edges, never the decoded source text or markup.
+            $leading = strlen( $decoded ) - strlen( ltrim( $decoded ) );
+            $trailing = strlen( $decoded ) - strlen( rtrim( $decoded ) );
+            $part = substr( $decoded, 0, $leading ) . $safe_replacements[$key]
+                . ( $trailing ? substr( $decoded, -$trailing ) : '' );
         }
         unset( $part );
         $html = implode( '', $parts );
