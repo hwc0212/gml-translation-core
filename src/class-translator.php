@@ -16,6 +16,29 @@ class GML_Translation_Translator {
 	const MAX_SOURCE_BYTES = 32768;
 
     private $enqueue_subject = null;
+    private $full_read_failed = false;
+
+    /** Full reads keep their array return contract for gettext callers. */
+    public function full_dictionary_read_failed() {
+        return $this->full_read_failed;
+    }
+
+    /** An empty result is valid. Read the error before any other WP query can reset it. */
+    private function dictionary_rows( $query ) {
+        global $wpdb;
+        if ( ! is_string( $query ) || $query === '' ) return null;
+        $suppress = method_exists( $wpdb, 'suppress_errors' );
+        if ( $suppress ) $previous = $wpdb->suppress_errors();
+        try {
+            $rows = $wpdb->get_results( $query );
+            return is_array( $rows ) && ( $wpdb->last_error ?? '' ) === '' ? $rows : null;
+        } catch ( Throwable $error ) {
+            return null;
+        } finally {
+            if ( $suppress ) $wpdb->suppress_errors( $previous );
+        }
+    }
+
     private static $memory_cache = [];
 	private static $known_missing = [];
 	private static $dict_loaded   = [];
@@ -35,6 +58,7 @@ class GML_Translation_Translator {
         $target_lang  = sanitize_key( $target_lang );
         $nodes        = is_array( $parsed['nodes'] ?? null ) ? $parsed['nodes'] : [];
         $replacements = [];
+        unset( $parsed['dictionary_read_failed'] );
         if ( $discovery ) $parsed['enqueue_result'] = 0;
         if ( empty( $nodes ) || $target_lang === '' ) {
             $parsed['replacements'] = [];
@@ -63,6 +87,13 @@ class GML_Translation_Translator {
         $subject = $parsed['resource'] ?? ( class_exists( 'GML_Resource_Identity' ) ? GML_Resource_Identity::current_public() : null );
         $observed = GML_Manual_Publish::observe_resource( $subject, array_keys( $unique ) );
 		$dictionary = $this->load_dictionary_for_hashes( $source_lang, $target_lang, array_keys( $unique ) );
+        if ( $dictionary === null ) {
+            // Never interpret a partial read as missing text, even during discovery.
+            $parsed['dictionary_read_failed'] = true;
+            $parsed['replacements'] = [];
+            if ( $discovery ) $parsed['enqueue_result'] = false;
+            return $parsed;
+        }
         $uncached   = [];
         $subject=$parsed['resource']??(class_exists('GML_Resource_Identity')?GML_Resource_Identity::current_public():null);
         $this->enqueue_subject = $subject;
@@ -186,13 +217,14 @@ class GML_Translation_Translator {
 		$table = $wpdb->prefix . 'gml_index';
 		foreach ( array_chunk( $missing, 500 ) as $chunk ) {
 			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
-			$rows = $wpdb->get_results( $wpdb->prepare(
+			$rows = $this->dictionary_rows( $wpdb->prepare(
 				"SELECT source_hash, translated_text FROM $table
 				 WHERE source_hash IN ($placeholders)
 				 AND source_lang = %s AND target_lang = %s AND status IN ('auto','manual')",
 				array_merge( $chunk, [ $source_lang, $target_lang ] )
 			) );
-			foreach ( (array) $rows as $row ) {
+			if ( $rows === null ) return null;
+			foreach ( $rows as $row ) {
 				$translated = (string) $row->translated_text;
 				self::$memory_cache[ $pair ][ $row->source_hash ] = strpos( $translated, '<' ) !== false
 					? GML_Translation_Text::plain_text( $translated )
@@ -214,18 +246,23 @@ class GML_Translation_Translator {
     }
 
     public function get_dictionary( $target_lang ) {
+        $this->full_read_failed = false;
 		global $wpdb;
 		$source_lang = sanitize_key( get_option( 'gml_source_lang', 'en' ) );
         $target_lang = sanitize_key( $target_lang );
 		$pair = self::pair_key( $source_lang, $target_lang );
 		if ( empty( self::$dict_loaded[ $pair ] ) ) {
 			$table = $wpdb->prefix . 'gml_index';
-			$rows  = $wpdb->get_results( $wpdb->prepare(
+			$rows  = $this->dictionary_rows( $wpdb->prepare(
 				"SELECT source_hash, translated_text FROM $table
 				 WHERE source_lang = %s AND target_lang = %s AND status IN ('auto','manual')",
 				$source_lang,
 				$target_lang
 			) );
+			if ( $rows === null ) {
+				$this->full_read_failed = true;
+				return [];
+			}
 			self::$memory_cache[ $pair ] = [];
 			foreach ( (array) $rows as $row ) {
 				$translated = (string) $row->translated_text;

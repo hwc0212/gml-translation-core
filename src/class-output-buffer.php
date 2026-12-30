@@ -27,6 +27,12 @@ class GML_Translation_Output_Buffer {
 
     /** @var array<string, array<string, true>> Request-local upstream translations by language and text hash. */
     private static $pretranslated_texts = [];
+    private static $gettext_failures = [];
+
+    /** Gettext may already have emitted source text before the HTML pass. */
+    public static function register_gettext_failure( $lang ) {
+        self::$gettext_failures[ sanitize_key( $lang ) ] = true;
+    }
 
     public function __construct( $register_hooks = true ) {
         if ( ! $register_hooks ) return;
@@ -107,7 +113,7 @@ class GML_Translation_Output_Buffer {
                 return $html;
             }
             if (!GML_Resource_Manifest_Store::tables_ready()) {
-                return $this->protect_incomplete_translation($html);
+                return $this->guard_output( $html, 'inventory_version' );
             }
 
             // ── Safety: skip translation if resources are tight ──────────────────
@@ -118,7 +124,7 @@ class GML_Translation_Output_Buffer {
             // 1. Skip pages larger than 1 MB — DOMDocument + mb_encode_numericentity
             //    on a 1 MB+ string can spike memory usage by 4-6×.
             if ( $html_len > 1048576 ) {
-                return $this->protect_incomplete_translation( $html );
+                return $this->guard_output( $html, 'html_limit' );
             }
 
             // 2. Skip if less than 16 MB of memory headroom remains.
@@ -128,8 +134,12 @@ class GML_Translation_Output_Buffer {
                 // Need roughly 6× the HTML size for DOMDocument + tokenisation + rebuild
                 $needed = $html_len * 6;
                 if ( $headroom < max( $needed, 16 * 1024 * 1024 ) ) {
-                    return $this->protect_incomplete_translation( $html );
+                    return $this->guard_output( $html, 'memory_limit' );
                 }
+            }
+
+            if ( ! empty( self::$gettext_failures[ $this->target_lang ] ) ) {
+                return $this->guard_output( $html, 'dictionary_read' );
             }
 
             // Bound the work before reading or parsing a signed cache hit.
@@ -190,6 +200,9 @@ class GML_Translation_Output_Buffer {
                 $parser     = new GML_HTML_Parser();
                 $parsed     = $parser->parse( $html_clean );
                 $translated = ( new GML_Translator() )->translate( $parsed, $this->target_lang );
+                if ( ! empty( $translated['dictionary_read_failed'] ) || ! empty( self::$gettext_failures[ $this->target_lang ] ) ) {
+                    return $this->guard_output( $html, 'dictionary_read' );
+                }
                 $translation_ready = $this->translation_is_index_ready( $translated );
                 $is_index_ready = $this->publication_is_index_ready( $translation_ready );
                 $result     = $parser->rebuild( $translated );
@@ -234,12 +247,9 @@ class GML_Translation_Output_Buffer {
 
                 return $result;
             } catch ( \Throwable $e ) {
-                // Catch both Exception and Error (e.g. TypeError, ValueError in PHP 8)
-                $message = class_exists( 'GML_AI_HTTP_Transport' )
-                    ? GML_AI_HTTP_Transport::redact( $e->getMessage() )
-                    : sanitize_text_field( $e->getMessage() );
-                error_log( 'GML Output Buffer processing failed: ' . $message );
-                return $this->protect_incomplete_translation( $html );
+                // Never copy exception text, SQL or page content into diagnostics.
+                error_log( 'GML Output Buffer processing failed: render_error' );
+                return $this->guard_output( $html, 'render_error' );
             }
         }
 
@@ -326,15 +336,28 @@ class GML_Translation_Output_Buffer {
          * search engines from indexing an English or partially translated copy.
          */
         protected function protect_incomplete_translation( $html ) {
+            return $this->guard_output( $html, 'publication_policy' );
+        }
+
+        /** Operational faults return before sealing or storing a normal render. */
+        private function guard_output( $html, $reason ) {
+            if ( $reason !== 'publication_policy' ) {
+                if ( ! defined( 'DONOTCACHEPAGE' ) ) define( 'DONOTCACHEPAGE', true );
+                if ( ! headers_sent() ) {
+                    header( 'Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0', true );
+                    header( 'X-Robots-Tag: noindex', false );
+                }
+                try {
+                    do_action( 'litespeed_control_set_nocache', 'GML output protection' );
+                } catch ( Throwable $ignored ) {
+                    // An optional cache integration cannot prevent HTML protection.
+                }
+            }
             $html = preg_replace(
                 '#\s*<link\b(?=[^>]*\brel=["\']alternate["\'])(?=[^>]*\bhreflang=["\'][^"\']+["\'])[^>]*>#i',
                 '',
                 (string) $html
             );
-            if ( stripos( $html, 'data-gml-translation-status="incomplete"' ) !== false ) {
-                return $html;
-            }
-
             // Emit one unambiguous robots directive. Search engines generally
             // choose the most restrictive duplicate value, but a single tag is
             // easier to audit and cannot conflict with an earlier "index" tag.
@@ -344,7 +367,7 @@ class GML_Translation_Output_Buffer {
                 $html
             );
 
-            $tag = '<meta name="robots" content="noindex, follow" data-gml-translation-status="incomplete">' . "\n";
+            $tag = '<meta name="robots" content="noindex, follow" data-gml-translation-status="incomplete" data-gml-output-reason="' . $reason . '">' . "\n";
             if ( stripos( $html, '</head>' ) !== false ) {
                 return preg_replace( '#</head>#i', $tag . '</head>', $html, 1 );
             }

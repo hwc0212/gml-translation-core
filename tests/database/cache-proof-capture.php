@@ -65,7 +65,8 @@ add_filter('pre_http_request',static function($pre,$args,$url)use(&$mode,&$calls
   gml_db_assert($cached!==$html && $output===$cached,'GML page cache fast path retains the cached body unchanged');
   return ['response'=>['code'=>200],'headers'=>['content-type'=>'text/html'],'body'=>$output,'cookies'=>[]];
  }
- if($mode==='no-seal'||$mode==='rejected'){
+ if($mode==='no-seal'||$mode==='rejected'||$mode==='guard'){
+  if($mode==='guard')$html=str_replace('</head>','<meta name="robots" content="noindex, follow" data-gml-translation-status="incomplete" data-gml-output-reason="dictionary_read"></head>',$html);
   if($mode==='rejected')GML_Cache_Proof::seal($html,null);
   $output=apply_filters('litespeed_buffer_after',$html);
   gml_db_assert($output===$html,'observing a missing seal preserves public HTML');
@@ -116,7 +117,7 @@ $matrix=[
  'source-child'=>'','same'=>'','mix'=>'capture_different_response','cached'=>'capture_cache_hit',
  'cloud-hit'=>'capture_cache_hit','page-hit'=>'capture_cache_hit','unknown'=>'capture_pair_unavailable','ambiguous'=>'capture_pair_unavailable',
  'expired'=>'capture_expired','bad-signature'=>'capture_proof_not_valid','cookie'=>'capture_pair_unavailable',
- 'no-seal'=>'capture_seal_not_run','rejected'=>'capture_seal_incomplete','record-db-error'=>'capture_storage_write_failed',
+ 'guard'=>'capture_seal_not_run','no-seal'=>'capture_seal_not_run','rejected'=>'capture_seal_incomplete','record-db-error'=>'capture_storage_write_failed',
  'both-write-errors'=>'capture_pair_unavailable','receiver-read'=>'capture_storage_read_failed','reader-fault'=>'capture_storage_read_failed',
  'disappeared'=>'capture_record_missing','lost-input'=>'capture_record_missing','mismatch'=>'capture_snapshot_mismatch',
  'claim'=>'capture_claim_unavailable','version'=>'capture_version_changed',
@@ -132,6 +133,7 @@ foreach($matrix as $test=>$code){
   foreach(['sensitive-detail','Original sentence','gml_capture_injected',$_SERVER['HTTP_X_GML_PROOF_CAPTURE']]as$private)
    if(strpos($json,$private)!==false)throw new RuntimeException('unpaired result leaked private material');
  }
+ if($test==='guard')gml_db_assert(($data['capture']['output_reason']??null)==='dictionary_read','unpaired capture retains the output hint without replacing its failure code');
  if($test==='cached')gml_db_assert($data['capture']['cache_signals']['x-litespeed-cache']==='hit','case-insensitive exact header and independent cache layers');
  if($test==='page-hit')gml_db_assert($data['capture']['step']==='page_cache_hit','internal cache observation is separate from header evidence');
  if($test==='reader-fault'||$test==='receiver-read')gml_db_assert($data['capture']['step']===($test==='reader-fault'?'record_read':'input_read_failed'),'differentiate initiator and receiver reads');

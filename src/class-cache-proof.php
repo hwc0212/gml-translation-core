@@ -4,6 +4,34 @@ if ( ! defined( 'ABSPATH' ) ) exit;
 final class GML_Cache_Proof {
     const META = 'gml-cache-proof';
     const VERSION = 2;
+    private const OUTPUT_REASONS = [ 'dictionary_read', 'html_limit', 'memory_limit', 'inventory_version', 'render_error', 'publication_policy' ];
+
+    /** Untrusted response hint only. Never used to authorize a proof or an ACK. */
+    private static function protection_hint( DOMDocument $dom ) {
+        $reason = '';
+        foreach ( $dom->getElementsByTagName( 'meta' ) as $tag ) {
+            if ( $tag->parentNode->nodeName !== 'head' || strtolower( $tag->getAttribute( 'name' ) ) !== 'robots' ) continue;
+            if ( $tag->getAttribute( 'data-gml-translation-status' ) !== 'incomplete' ) continue;
+            if ( $reason !== '' || ! preg_match( '/\bnoindex\b/i', $tag->getAttribute( 'content' ) ) ) return '';
+            $reason = $tag->getAttribute( 'data-gml-output-reason' );
+            if ( ! in_array( $reason, self::OUTPUT_REASONS, true ) ) return '';
+        }
+        return $reason;
+    }
+
+    /** An early output guard has no seal to pair. Inspect only bounded HTML. */
+    public static function unpaired_output_reason( $html ) {
+        if ( ! is_string( $html ) || strlen( $html ) > 2097152 || stripos( $html, 'data-gml-output-reason' ) === false || ! class_exists( 'DOMDocument' ) ) return '';
+        $previous = libxml_use_internal_errors( true );
+        try {
+            $dom = new DOMDocument();
+            $dom->loadHTML( '<?xml encoding="UTF-8">' . $html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING );
+            return self::protection_hint( $dom );
+        } finally {
+            libxml_clear_errors();
+            libxml_use_internal_errors( $previous );
+        }
+    }
     private static $sealed = false;
     public static function register_hooks() {
         add_filter( 'gml_resource_cache_render_start', [ __CLASS__, 'start' ], 10, 2 );
@@ -305,6 +333,8 @@ final class GML_Cache_Proof {
         $dom = new DOMDocument(); $previous = libxml_use_internal_errors( true );
         $dom->loadHTML( '<?xml encoding="UTF-8">' . $html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING );
         libxml_clear_errors(); libxml_use_internal_errors( $previous );
+        $hint = self::protection_hint( $dom );
+        if ( $hint !== '' ) $diagnostic['output_reason'] = $hint;
         $tokens = [];
         foreach ( $dom->getElementsByTagName( 'meta' ) as $tag ) if ( strtolower( $tag->getAttribute( 'name' ) ) === self::META ) $tokens[] = $tag->getAttribute( 'content' );
         if ( count( $tokens ) !== 1 ) {
@@ -354,6 +384,7 @@ final class GML_Cache_Proof {
     public static function safe_diagnostic( $value ) {
         if ( ! is_array( $value ) ) return [];
         $safe = [];
+        if ( in_array( $value['output_reason'] ?? '', self::OUTPUT_REASONS, true ) ) $safe['output_reason'] = $value['output_reason'];
         foreach ( [ 'rendered_at', 'observed_at' ] as $key ) if ( isset( $value[$key] ) && is_int( $value[$key] ) && $value[$key] > 0 ) $safe[$key] = $value[$key];
         foreach ( [ 'signed_snapshot_digest', 'expected_snapshot_digest' ] as $key ) if ( is_string( $value[$key] ?? null ) && preg_match( '/^[a-f0-9]{64}$/D', $value[$key] ) ) $safe[$key] = $value[$key];
         if ( in_array( $value['extraction_reason'] ?? '', [ 'html_limit_or_dom_unavailable', 'html_parse_failed', 'document_structure', 'title_cardinality', 'description_cardinality', 'canonical_cardinality', 'body_structure_or_encoding' ], true ) ) $safe['extraction_reason'] = $value['extraction_reason'];

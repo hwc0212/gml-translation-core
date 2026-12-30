@@ -48,6 +48,8 @@ run_scenario php "$ROOT/cache-confirmation.php"
 run_scenario php "$ROOT/cache-generation-race.php"
 run_scenario php "$ROOT/css-registration.php"
 run_scenario php "$ROOT/cache-response-boundary.php"
+expected_scenarios=$((expected_scenarios + 1))
+run_scenario php "$ROOT/dictionary-failure.php"
 run_scenario php "$ROOT/gemini-response.php"
 run_scenario php "$ROOT/failure-recovery.php"
 run_scenario php "$ROOT/seo-connection.php"
