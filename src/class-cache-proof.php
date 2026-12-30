@@ -199,6 +199,36 @@ final class GML_Cache_Proof {
         return $visible !== null && hash_equals( $target, $visible ) ? $target : null;
     }
 
+    /**
+     * Oxygen post cards give the title and action separate rows via CSS.
+     * Split those two labels even when a minifier drops the intervening
+     * indentation. Never infer a boundary from adjacent links alone.
+     */
+    private static function starts_card_action( DOMElement $action ) {
+        $space = " \t\n\r\f";
+        if ( trim( $action->getAttribute( 'class' ), $space ) !== 'oxy-read-more' ) return false;
+        $card = $action->parentNode;
+        if ( ! ( $card instanceof DOMElement ) || $card->nodeName !== 'div'
+            || trim( $card->getAttribute( 'class' ), $space ) !== 'oxy-post' ) return false;
+        $title = $action->previousSibling;
+        if ( $title && $title->nodeType === XML_TEXT_NODE && trim( $title->nodeValue, $space ) === '' ) {
+            $title = $title->previousSibling;
+        }
+        if ( ! ( $title instanceof DOMElement ) || $title->nodeName !== 'a'
+            || trim( $title->getAttribute( 'class' ), $space ) !== 'oxy-post-title' ) return false;
+        $href = $action->getAttribute( 'href' );
+        if ( $title->getAttribute( 'href' ) !== $href || ! preg_match( '~\A(?:/(?!/)|https?://[^/?#\s]+)[^\s]*\z~iD', $href ) ) return false;
+        foreach ( [ $card, $title, $action ] as $node ) {
+            if ( $node->hasAttribute( 'style' ) || $node->hasAttribute( 'hidden' ) || $node->hasAttribute( 'aria-hidden' ) ) return false;
+        }
+        foreach ( [ $title, $action ] as $link ) {
+            if ( $link->childNodes->length !== 1 || $link->firstChild->nodeType !== XML_TEXT_NODE ) return false;
+            $label = $link->firstChild->nodeValue;
+            if ( $label === '' || trim( $label, $space ) !== $label ) return false;
+        }
+        return true;
+    }
+
     /** DOM has already decoded entities. Keep inline word boundaries and exact preformatted text. */
     private static function body_digest( DOMNode $body, &$trace = null, $collect = false ) {
         $parts = []; $flow = ''; $ok = true; $paths = []; $path = '';
@@ -232,7 +262,7 @@ final class GML_Cache_Proof {
             $block = isset( $blocks[$tag] ) || ( $svg && in_array( $tag, [ 'svg', 'symbol', 'title', 'desc', 'text' ], true ) );
             if ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:inline(?:-block|-flex|-grid)?|contents)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = false;
             elseif ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:block|flex|grid|list-item|table)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = true;
-            if ( $block ) $flush();
+            if ( $block || ( ! $svg && $tag === 'a' && self::starts_card_action( $node ) ) ) $flush();
             $mail = ! $svg && $tag === 'a' ? self::mail_link_tag( $node ) : null;
             if ( $mail !== null ) {
                 // Preserve the position and surrounding inline whitespace. The NUL

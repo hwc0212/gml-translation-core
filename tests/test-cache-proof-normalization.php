@@ -70,4 +70,64 @@ foreach ( [ 'Contact ' => 'Contact', 'today' => 'tomorrow', 'Document title' => 
 }
 check_proof( GML_Cache_Proof::verify( $readback, $next ) === 'old_render_version', 'protected mail does not bypass snapshot comparison' );
 check_proof( GML_Cache_Proof::verify( $readback, $expected, 'noindex' ) === 'robots_policy_mismatch', 'header policy remains authoritative' );
+
+// Oxygen card titles and actions are distinct labels. No global whitespace exception for anchors.
+$gap = "\n\t\n\n\t";
+$card = '<div class="oxy-post"><a class="oxy-post-title" href="/item/">Article 2030</a>' . $gap
+    . '<a href="/item/" class="oxy-read-more">Read more</a></div>';
+$compact = str_replace( $gap, '', $card );
+foreach ( [
+    $card,
+    str_replace( '/item/', 'https://example.invalid/es/item/', $card ),
+    str_replace( [ 'Article 2030', 'Read more' ], [ 'Статья 2030', 'Читать далее' ], $card ),
+    $card . $card,
+    str_replace( '<a ', '<a style="display:block" ', $card ),
+] as $i => $markup ) {
+    $token = signed_proof( html_proof( $markup ), $expected );
+    $joined = str_replace( $gap, '', $markup );
+    check_proof( GML_Cache_Proof::verify( str_replace( $gap, '', $token ), $expected ) === '', 'card indentation removed ' . $i );
+    check_proof( GML_Cache_Proof::verify( str_replace( $joined, $markup, signed_proof( html_proof( $joined ), $expected ) ), $expected ) === '', 'card indentation added ' . $i );
+}
+GML_Cache_Proof::fields( html_proof( $compact ), true, $why, true, $card_trace );
+check_proof( $card_trace['parts'] === [ [ 'text', 'Article 2030' ], [ 'text', 'Read more' ] ], 'card labels are independently bound' );
+$token = signed_proof( html_proof( $card ), $expected );
+foreach ( [
+    str_replace( 'Article 2030', 'Article2030', $compact ),
+    str_replace( 'Read more', 'Readmore', $compact ),
+    str_replace( '2030', '2031', $compact ),
+    str_replace( 'Read more', 'New label', $compact ),
+    str_replace( [ '2030<', '>Read' ], [ '2030R<', '>ead' ], $compact ),
+    str_replace( $gap, '&nbsp;', $card ),
+    str_replace( $gap, 'visible', $card ),
+    str_replace( '2030<', '2030 <', $compact ),
+    str_replace( '>Read', '> Read', $compact ),
+    str_replace( 'class="oxy-post-title"', '', $compact ),
+    str_replace( 'href="/item/" class', 'href="/other/" class', $compact ),
+    '<div>Article 2030 Read more</div>',
+] as $i => $changed ) {
+    check_proof( GML_Cache_Proof::verify( str_replace( $card, $changed, $token ), $expected ) === 'render_fields_changed', 'card content or role changed ' . $i );
+}
+foreach ( [
+    '<a href="/item/">One</a>' . $gap . '<a href="/item/">Two</a>',
+    str_replace( 'class="oxy-post"', 'class="oxy-post-other"', $card ),
+    str_replace( 'oxy-post-title', 'other-oxy-post-title', $card ),
+    str_replace( 'oxy-read-more', 'oxy-read-more-link', $card ),
+    str_replace( 'href="/item/" class', 'href="/other/" class', $card ),
+    str_replace( ' href="/item/"', '', $card ),
+    str_replace( '/item/', '#anchor', $card ),
+    str_replace( 'Article 2030', '<span>Article</span> 2030', $card ),
+    str_replace( 'Read more', '<span>Read more</span>', $card ),
+    str_replace( '<div ', '<div style="display:inline" ', $card ),
+    str_replace( 'class="oxy-post-title"', 'style="display:inline" class="oxy-post-title"', $card ),
+    str_replace( 'class="oxy-read-more"', 'style="display:inline" class="oxy-read-more"', $card ),
+    str_replace( '<a ', '<a hidden ', $card ),
+    str_replace( '<a ', '<a aria-hidden="true" ', $card ),
+    str_replace( $gap, '<!-- boundary -->' . $gap, $card ),
+    '<pre>' . $card . '</pre>',
+    '<div style="white-space:pre-wrap">' . $card . '</div>',
+    '<svg><text><tspan>One</tspan>' . $gap . '<tspan>Two</tspan></text></svg>',
+] as $i => $other ) {
+    $token = signed_proof( html_proof( $other ), $expected );
+    check_proof( GML_Cache_Proof::verify( str_replace( $gap, '', $token ), $expected ) === 'render_fields_changed', 'unproven adjacency still significant ' . $i );
+}
 echo "OK normalized signed cache fields ($total checks)\n";
