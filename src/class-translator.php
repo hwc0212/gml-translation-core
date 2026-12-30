@@ -251,14 +251,11 @@ class GML_Translation_Translator {
         ], true );
         if ( false === $saved ) return false;
 
-		$pair = self::pair_key( $source_lang, $target_lang );
-        if ( isset( self::$memory_cache[ $pair ] ) ) {
-            $clean = (string) $translated_text;
-			self::$memory_cache[ $pair ][ $hash ] = strpos( $clean, '<' ) !== false
-                ? GML_Translation_Text::plain_text( $clean )
-                : $clean;
-			unset( self::$known_missing[ $pair ][ $hash ] );
-        }
+        // A successful upsert may have skipped a protected manual value.
+        // Never publish the attempted value into request-local dictionaries.
+        // Reload just this key on demand, or refresh a full dictionary on its next read.
+        $pair = self::pair_key( $source_lang, $target_lang );
+        unset( self::$memory_cache[ $pair ][ $hash ], self::$known_missing[ $pair ][ $hash ], self::$dict_loaded[ $pair ] );
         wp_cache_delete( 'gml_dict_' . $source_lang . '_' . $target_lang, 'gml_translate' );
         return true;
     }
