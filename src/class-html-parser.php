@@ -144,13 +144,27 @@ class GML_HTML_Parser {
             $decoded = html_entity_decode( $raw, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
             $edges = " \t\n\r\0\x0B\f";
             $key = trim( $decoded, $edges );
+            // DOMDocument may preserve these HTML5-only names literally.
+            // Match the actual inventory key, including when that entry was
+            // kept or missing and another ordinary phrase has a translation.
+            $named = strpos( $raw, '&Tab;' ) !== false || strpos( $raw, '&NewLine;' ) !== false;
+            if ( $named ) {
+                $literal = str_replace( [ '&Tab;', '&NewLine;' ], [ '&amp;Tab;', '&amp;NewLine;' ], $raw );
+                $literal = trim( html_entity_decode( $literal, ENT_QUOTES | ENT_HTML5, 'UTF-8' ), $edges );
+                if ( ! isset( $node_keys ) ) $node_keys = array_fill_keys( array_column( $parsed['nodes'] ?? [], 'text' ), true );
+                if ( isset( $node_keys[$literal] ) ) $key = $literal;
+            }
             if ( ! array_key_exists( $key, $safe_replacements ) ) continue;
             // Trim and restore from the same representation. A separator such
             // as &#32; is whitespace only after decoding. Copy only the two
             // whitespace edges, never the decoded source text or markup.
             $leading = strlen( $decoded ) - strlen( ltrim( $decoded, $edges ) );
             $trailing = strlen( $decoded ) - strlen( rtrim( $decoded, $edges ) );
-            $part = substr( $decoded, 0, $leading ) . $safe_replacements[$key]
+            $replacement = $safe_replacements[$key];
+            // A human translation may already include the named separators.
+            if ( $named && $leading ) $replacement = ltrim( $replacement, $edges );
+            if ( $named && $trailing ) $replacement = rtrim( $replacement, $edges );
+            $part = substr( $decoded, 0, $leading ) . $replacement
                 . ( $trailing ? substr( $decoded, -$trailing ) : '' );
         }
         unset( $part );
