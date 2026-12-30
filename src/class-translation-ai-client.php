@@ -275,7 +275,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
             if ( ! empty( $result['ok'] ) ) {
                 $translated = $count === 1 ? [ $result['text'] ] : $this->parse_batch_output( $result['text'], $count );
                 foreach ($translated as $index=>$text) {
-                    try { $this->check_translation_quality($texts[$index],$text); }
+                    try { $this->check_translation_quality( $texts[$index], $text, $source, $target, $type ); }
                     catch (Throwable $error) {
                         $this->last_error['item_index']=$index;
                         if ( in_array( $this->last_error['code'] ?? '', [ 'protected_term', 'translation_contamination' ], true ) ) {
@@ -335,7 +335,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
         return $result[0];
     }
 
-    private function check_translation_quality( $source, $target ) {
+    private function check_translation_quality( $source, $target, $source_lang = '', $target_lang = '', $type = 'text' ) {
         // Also applies to single-item retries after a rejected numbered batch.
         // Preserve real references in the source, including a leading [1].
         if ( 1 !== preg_match( '/[^\s\p{Z}\p{Cf}]/u', $target ) ) {
@@ -401,6 +401,16 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
         if ( class_exists( 'GML_HTML_Parser' ) ) {
             $parser = new GML_HTML_Parser();
             if ( ! $parser->verify_brand_protection( $source, $target ) ) $this->translation_failure( 'protected_term', 'Translation changed a protected term; no result was accepted.' );
+        }
+        // A comma-led continuation can legitimately end with ". For" before another
+        // link. Only hold an extra, dangling Russian preposition after a closed
+        // sentence. Never trim a translation or apply this heuristic on readback.
+        if ( $type === 'text' && preg_match( '/^en(?:[-_]|$)/i', $source_lang )
+            && preg_match( '/^ru(?:[-_]|$)/i', $target_lang )
+            && preg_match( '/^\s*,\s*\p{L}.*\p{L}[.!?]\s*\z/us', $source )
+            && ! preg_match( '/\bДля\b/iu', $source )
+            && preg_match( '/^\s*,\s*\p{Cyrillic}.*\p{Cyrillic}[.!?]\s+Для\s*\z/us', $target ) ) {
+            $this->translation_failure( 'translation_contamination', 'Unexpected trailing preposition after a complete sentence. Review this fragment before retrying.' );
         }
         if (!GML_Translation_Text::obvious_contamination($source,$target)) return;
         $this->last_error = ['code'=>'translation_contamination','message'=>'Obvious translation instruction leakage. Review this item before retrying.','status'=>0,'retryable'=>false];

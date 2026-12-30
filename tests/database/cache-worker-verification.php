@@ -276,15 +276,29 @@ cache_fixture_reset($ids);GML_Page_Cache::invalidate_resources([$ids[0]]);
 $adapter=static function(){delete_option(GML_Resource_Cache_Worker::LOCK);return true;};
 GML_Resource_Cache_Worker::run();
 gml_db_assert(count(GML_Page_Cache::pending_clusters())===1,'lost lease cannot acknowledge an outbox token');
-$failed_calls=0;$adapter=static function()use(&$failed_calls){$failed_calls++;return ['error'=>'persistent_failure'];};
+$peer_calls = [];
+$peers = static function( $adapters ) use ( &$peer_calls ) {
+    return [
+        'contract' => static function( $url ) use ( &$peer_calls ) { $peer_calls['contract'][] = $url; return true; },
+        'public' => static function( $url ) use ( &$peer_calls ) { $peer_calls['public'][] = $url; return [ 'state'=>'verified', 'verified_at'=>time() ]; },
+    ] + $adapters;
+};
+add_filter( 'gml_resource_cluster_cache_adapters', $peers, 99 );
+$failed_calls=0;$adapter=static function()use(&$failed_calls){$failed_calls++;return ['error'=>'persistent_failure','diagnostic'=>['observed_at'=>time()]];};
 for($i=0;$i<6;$i++){if($i){$cursor=GML_Resource_Cache_Worker::cursor($ids[0]);$cursor['next_due']=0;update_option(GML_Resource_Cache_Worker::CURSOR_PREFIX.$ids[0],$cursor,false);}GML_Resource_Cache_Worker::run();}
 $c=GML_Resource_Cache_Worker::cursor($ids[0]);
 gml_db_assert($c['state']==='failed' && $c['next_due']===null && $c['providers']['0:fixture']['attempts']===6,'persistent failure remains durable after six attempts with automatic retry stopped');
 GML_Resource_Cache_Worker::run();
 gml_db_assert($failed_calls===6 && get_option('gml_resource_cache_worker_status')['state']==='manual_required','terminal failure never silently resumes or produces a seventh automatic purge');
 gml_db_assert(GML_Resource_Cache_Worker::retry($ids[0])===true,'explicit cache-only retry rearms failed work');
+$rearmed = GML_Resource_Cache_Worker::cursor( $ids[0] )['providers'];
+gml_db_assert( !isset( $rearmed['0:fixture']['diagnostic'] ) && isset( get_option( 'gml_resource_cache_worker_status' )['last_error']['diagnostic']['observed_at'] ), 'explicit retry separates the previous observation from the active attempt' );
+gml_db_assert( $rearmed['0:public']['state']==='verified' && $rearmed['0:contract']['state']==='adapter_confirmed', 'successful peer receipts retain their distinct proof scopes' );
+$expected_urls = GML_Page_Cache::pending_clusters()[0]['urls'];
 $adapter=static function(){return true;};GML_Resource_Cache_Worker::run();
 gml_db_assert(GML_Page_Cache::pending_clusters()===[],'explicit retry can finish without recreating translation work');
+gml_db_assert( $peer_calls['contract'] === $expected_urls && $peer_calls['public'] === $expected_urls, 'same-version retry never dispatches an already confirmed peer twice' );
+remove_filter( 'gml_resource_cluster_cache_adapters', $peers, 99 );
 cache_fixture_reset($ids);
 $throw=static function(){throw new RuntimeException('synthetic scheduler extension failure');};
 add_filter('pre_schedule_event',$throw);

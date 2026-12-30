@@ -95,3 +95,34 @@ foreach ($cases as $index => $case) {
     if ($passed !== $expected) throw new RuntimeException('Quality fixture failed: ' . $index);
 }
 echo 'OK format quality cases=' . count($cases) . "\n";
+
+// Limit this diagnostic to machine translation of a closed inline continuation.
+// A separate "For", a linking ". For", and an ordinary next sentence are valid.
+if ( getenv( 'GML_TEST_OZON_ONLY' ) !== '1' ) {
+    $closed = ', specify your requirements.';
+    $extra = ', укажите требования. Для';
+    $inline = [
+        [ $closed, $extra, 'en', 'ru', 'text', false ],
+        [ $closed, $extra, 'en-US', 'ru_RU', 'text', false ],
+        [ 'For', 'Для', 'en', 'ru', 'text', true ],
+        [ $closed . ' For', $extra, 'en', 'ru', 'text', true ],
+        [ $closed, ', укажите требования.', 'en', 'ru', 'text', true ],
+        [ $closed, ', укажите требования. Для образцов нужен адрес.', 'en', 'ru', 'text', true ],
+        [ ', retain the literal Для.', $extra, 'en', 'ru', 'text', true ],
+        [ $closed, $extra, 'en', 'ru', 'seo', true ],
+        [ $closed, $extra, 'de', 'ru', 'text', true ],
+    ];
+    foreach ( [ 'de', 'es', 'fr', 'it' ] as $lang ) $inline[] = [ $closed, $extra, 'en', $lang, 'text', true ];
+    foreach ( $inline as $i => [ $src, $dst, $from, $to, $type, $expected ] ) {
+        $passed = true;
+        try {
+            $check->invoke( $client, $src, $dst, $from, $to, $type );
+        } catch ( RuntimeException $e ) {
+            $passed = false;
+            $error = $client->get_last_error();
+            if ( $error['code'] !== 'translation_contamination' || $error['retryable'] ) throw $e;
+        }
+        if ( $passed !== $expected ) throw new RuntimeException( 'Inline continuation fixture failed: ' . $i );
+    }
+    echo 'OK inline continuation cases=' . count( $inline ) . "\n";
+}

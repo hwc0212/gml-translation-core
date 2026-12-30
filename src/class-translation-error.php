@@ -101,7 +101,7 @@ class GML_Translation_Error {
             'empty_response' => 'Provider returned no final text', 'incomplete_response' => 'Provider returned an incomplete response',
             'output_limit' => 'Provider output was truncated', 'content_blocked' => 'Content was blocked by the provider',
             'empty_result' => 'Empty translation result', 'protected_term' => 'Protected term changed or removed',
-            'translation_contamination' => 'Translation contains unsupported output instructions',
+            'translation_contamination' => 'Translation contains unexpected extra content',
             'local_save_failed' => 'Local translation save failed', 'source_too_large' => 'Source segment exceeds the size limit',
             'source_mismatch' => 'Queue source and stored identity disagree',
             'manual_conflict' => 'Explicit request expired, changed or could not be saved. Review before retrying.',

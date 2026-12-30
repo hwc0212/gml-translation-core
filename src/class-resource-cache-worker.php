@@ -112,6 +112,11 @@ final class GML_Resource_Cache_Worker {
             if ( $wpdb->last_error !== '' ) return false;
             $cursor['next_due'] = 0; $cursor['state'] = 'pending'; unset( $cursor['ack_attempts'] );
             foreach ( (array) ( $cursor['providers'] ?? [] ) as $key => $state ) {
+                // run() rechecks the complete cluster signature before reusing a
+                // receipt. Do not re-dispatch a successful peer for the same URL.
+                if ( in_array( $state['state'] ?? '', [ 'verified', 'adapter_confirmed' ], true ) ) continue;
+                // The previous failure stays in the worker's historical last_error.
+                unset( $cursor['providers'][$key]['diagnostic'], $cursor['providers'][$key]['requested_at'] );
                 $cursor['providers'][$key]['next_due'] = 0;
                 $cursor['providers'][$key]['error'] = 'explicit_retry';
                 $cursor['providers'][$key]['state'] = 'retry';
