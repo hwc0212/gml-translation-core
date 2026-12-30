@@ -256,14 +256,18 @@ class GML_HTML_Parser {
         }, $tokenise, $replacements, $context );
     }
 
-    /** PhotoSwipe consumes this attribute as HTML, so encode its text layer too. */
+    /** Keep captions safe for both HTML and textContent lightbox consumers. */
     private function translated_caption_value( $raw, array $replacements ) {
         $key = trim( html_entity_decode( $raw, ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
         if ( $key === '' || ! array_key_exists( $key, $replacements ) || $replacements[ $key ] === $key ) return $raw;
         $value = html_entity_decode( (string) $replacements[ $key ], ENT_QUOTES | ENT_HTML5, 'UTF-8' );
         $value = trim( GML_Translation_Text::clean_markdown_wrappers( GML_Translation_Text::plain_text( $value ) ) );
         if ( $value === '' ) return $raw;
-        $text = htmlspecialchars( $value, ENT_NOQUOTES | ENT_HTML5, 'UTF-8' );
+        // Escape the attribute once. On the inner layer encode only possible
+        // markup or entity openers: HTML consumers interpret those, whereas
+        // textContent would display a double-encoded "&" or "<500" literally.
+        $text = preg_replace( '/&(?=#|[A-Za-z][A-Za-z0-9])/', '&amp;', $value );
+        $text = preg_replace( '/<(?![0-9])/', '&lt;', $text );
         return htmlspecialchars( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
     }
 
