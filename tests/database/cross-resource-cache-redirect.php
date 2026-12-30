@@ -88,6 +88,12 @@ $http=static function($pre,$args,$url)use(&$calls,&$target_calls,&$changed,$case
  }
  if($at===count($mapped)-1){
   $target_calls++;$code=$case==='target404'?404:($case==='target500'?500:($case==='extra-hop'?301:200));$body=cr_html($lang,$local,$case);$headers=['content-type'=>'text/html'];if($case==='extra-hop')$headers['location']=$mapped[0];if($case==='header-robots')$headers['x-robots-tag']='noindex';
+  if($case==='header-repeat')$headers['x-robots-tag']=['index,follow','noindex'];
+  if($case==='header-invalid')$headers['content-type']='text/htmlish; charset=UTF-8';
+  if($case==='header-multiple')$headers['content-type']=['text/html','text/plain'];
+  if($case==='header-good'){$headers['content-type']='Text/HTML; charset=UTF-8';$headers['x-robots-tag']=['index','follow'];}
+  if($case==='header-conflict')$headers['content-type']='text/plain; comment="text/html"';
+
   if(!$changed&&in_array($case,['flight-target','flight-source','flight-relation'],true)){$changed=true;if($case==='flight-target')GML_Page_Cache::invalidate_resources([(int)$tm->id]);elseif($case==='flight-source')GML_Page_Cache::invalidate_resources([(int)$sm->id]);else GML_Resource_Manifest_Store::mark_stale_by_key($source->get_key());}
   return['response'=>['code'=>$code],'headers'=>$headers,'body'=>$body];
  }
@@ -101,10 +107,12 @@ elseif($case==='missing-relation'){$wpdb->update(GML_Resource_Manifest_Store::ma
 elseif($case==='stale-source')GML_Resource_Manifest_Store::mark_stale_by_key($source->get_key());
 elseif($case==='stale-target')GML_Resource_Manifest_Store::mark_stale_by_key($target->get_key());
 $previous=['state'=>'requested','requested_at'=>time()-5];
-$positive=['valid','valid308','chain','noindex-target','manual-preserved'];
+$positive=['header-good','valid','valid308','chain','noindex-target','manual-preserved'];
 $worker_cases=['worker-flow','progress-target','guard-target','guard-sql','guard-commit','guard-lease','guard-blocker'];
 if(!in_array($case,$worker_cases,true)){
  foreach(['en','es','de','ru','fr']as$lang){$url=GML_URL_Helper::get_language_url($source->get_source_url(),$lang,'en',get_option('gml_languages'));$result=GML_LiteSpeed_Cache_Adapter::consume($url,cr_cluster(),$previous);
+  if ($case === 'header-repeat') cr_check(($result['error'] ?? '') === 'robots_policy_mismatch', 'honor repeated robots headers');
+  if (in_array($case, ['header-invalid','header-multiple','header-conflict'], true)) cr_check(($result['error'] ?? '') === 'public_not_html', 'invalid media type fails closed');
   if(in_array($case,$positive,true))cr_check(($result['scope']??'')==='anonymous_permanent_redirect_to_resource','known migration verifies independent '.$lang.' target');
   else cr_check(($result['state']??'')!=='verified'&&!empty($result['error']),'invalid migration/proof/version never verifies '.$case.' '.$lang);
   if(strpos($case,'flight-')===0)break;

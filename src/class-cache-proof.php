@@ -204,7 +204,7 @@ final class GML_Cache_Proof {
      * Split those two labels even when a minifier drops the intervening
      * indentation. Never infer a boundary from adjacent links alone.
      */
-    private static function starts_card_action( DOMElement $action ) {
+    private static function card_identity( DOMElement $action ) {
         $space = " \t\n\r\f";
         if ( trim( $action->getAttribute( 'class' ), $space ) !== 'oxy-read-more' ) return false;
         $card = $action->parentNode;
@@ -221,12 +221,15 @@ final class GML_Cache_Proof {
         foreach ( [ $card, $title, $action ] as $node ) {
             if ( $node->hasAttribute( 'style' ) || $node->hasAttribute( 'hidden' ) || $node->hasAttribute( 'aria-hidden' ) ) return false;
         }
+        $identity = [ $href ];
         foreach ( [ $title, $action ] as $link ) {
             if ( $link->childNodes->length !== 1 || $link->firstChild->nodeType !== XML_TEXT_NODE ) return false;
             $label = $link->firstChild->nodeValue;
             if ( $label === '' || trim( $label, $space ) !== $label ) return false;
+            // Bind label boundaries, not only the surrounding text flow.
+            $identity[] = preg_replace( '/[\x09\x0a\x0c\x0d\x20]+/', ' ', $label );
         }
-        return true;
+        return hash( 'sha256', implode( "\0", $identity ) );
     }
 
     /** DOM has already decoded entities. Keep inline word boundaries and exact preformatted text. */
@@ -262,7 +265,15 @@ final class GML_Cache_Proof {
             $block = isset( $blocks[$tag] ) || ( $svg && in_array( $tag, [ 'svg', 'symbol', 'title', 'desc', 'text' ], true ) );
             if ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:inline(?:-block|-flex|-grid)?|contents)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = false;
             elseif ( preg_match( '/(?:^|;)\s*display\s*:\s*(?:block|flex|grid|list-item|table)\s*(?:!important\s*)?(?:;|$)/i', $style ) ) $block = true;
-            if ( $block || ( ! $svg && $tag === 'a' && self::starts_card_action( $node ) ) ) $flush();
+            if ( $block ) $flush();
+            elseif ( ! $svg && $tag === 'a' && ( $identity = self::card_identity( $node ) ) !== false ) {
+                // A plain block boundary alone would also match two paragraphs
+                // with the same labels after both links were lost. Bind the
+                // shared destination without exporting the URL in inspections.
+                $flush();
+                $parts[] = [ 'card', $identity ];
+                if ( $collect ) $paths[] = $node->getNodePath();
+            }
             $mail = ! $svg && $tag === 'a' ? self::mail_link_tag( $node ) : null;
             if ( $mail !== null ) {
                 // Preserve the position and surrounding inline whitespace. The NUL
@@ -279,6 +290,13 @@ final class GML_Cache_Proof {
         // Optional private inspection uses the exact digest input; it never changes that input.
         if ( $collect && is_string( $json ) && strlen( $json ) <= 2097152 && count( $parts ) <= 16384 ) $trace = [ 'parts' => $parts, 'paths' => $paths ];
         return is_string( $json ) ? hash( 'sha256', $json ) : null;
+    }
+
+    /** Only a single HTML media type can attest an HTML response. */
+    public static function is_html_type( $value ) {
+        if ( is_array( $value ) && count( $value ) === 1 ) $value = reset( $value );
+        if ( ! is_string( $value ) || strpbrk( $value, ",\r\n" ) !== false ) return false;
+        return strcasecmp( trim( explode( ';', $value, 2 )[0], " \t" ), 'text/html' ) === 0;
     }
 
     public static function verify( $html, array $expected, $header_robots = '', &$diagnostic = null ) {
@@ -322,6 +340,13 @@ final class GML_Cache_Proof {
         $lang = strtolower( str_replace( '_', '-', $expected['lang'] ) );
         if ( $fields['lang'] !== $lang && strpos( $fields['lang'], $lang . '-' ) !== 0 ) return 'wrong_language';
         if ( $fields['title'] === '' || ( $fields['canonical'] === '' ? ! empty( $expected['indexable'] ) : ! self::same_url( $fields['canonical'], $expected['url'] ) ) ) return 'wrong_canonical_or_title';
+        // WordPress HTTP transports can expose repeated headers as lists.
+        // Never silently cast a noindex-bearing list to the string "Array".
+        if ( is_array( $header_robots ) ) {
+            foreach ( $header_robots as $line ) if ( ! is_string( $line ) ) return 'robots_policy_mismatch';
+            $header_robots = implode( ',', $header_robots );
+        }
+        if ( ! is_string( $header_robots ) ) return 'robots_policy_mismatch';
         $noindex = preg_match( '/\b(?:noindex|none)\b/i', implode( ',', $fields['robots'] ) . ',' . $header_robots );
         if ( (bool) $noindex === (bool) $expected['indexable'] ) return 'robots_policy_mismatch';
         return '';

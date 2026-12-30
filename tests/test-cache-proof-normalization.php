@@ -89,8 +89,13 @@ foreach ( [
     check_proof( GML_Cache_Proof::verify( str_replace( $joined, $markup, signed_proof( html_proof( $joined ), $expected ) ), $expected ) === '', 'card indentation added ' . $i );
 }
 GML_Cache_Proof::fields( html_proof( $compact ), true, $why, true, $card_trace );
-check_proof( $card_trace['parts'] === [ [ 'text', 'Article 2030' ], [ 'text', 'Read more' ] ], 'card labels are independently bound' );
+check_proof( $card_trace['parts'] === [ [ 'text', 'Article 2030' ], [ 'card', hash( 'sha256', "/item/\0Article 2030\0Read more" ) ], [ 'text', 'Read more' ] ], 'card labels are independently bound' );
 $token = signed_proof( html_proof( $card ), $expected );
+check_proof( GML_Cache_Proof::verify( $token, $expected, [ 'index', 'noindex' ] ) === 'robots_policy_mismatch', 'repeated robots header does not hide noindex' );
+check_proof( GML_Cache_Proof::is_html_type( [ 'text/html; charset=utf-8' ] ), 'single HTML header' );
+foreach ( [ 'text/htmlish', 'text/plain; comment="text/html"', 'text/html, text/plain', [ 'text/html', 'text/plain' ] ] as $type ) {
+    check_proof( ! GML_Cache_Proof::is_html_type( $type ), 'require unambiguous HTML' );
+}
 foreach ( [
     str_replace( 'Article 2030', 'Article2030', $compact ),
     str_replace( 'Read more', 'Readmore', $compact ),
@@ -104,6 +109,11 @@ foreach ( [
     str_replace( 'class="oxy-post-title"', '', $compact ),
     str_replace( 'href="/item/" class', 'href="/other/" class', $compact ),
     '<div>Article 2030 Read more</div>',
+    '<p>Article 2030</p><p>Read more</p>',
+    '<div>Article 2030<br>Read more</div>',
+    str_replace( '/item/', '/unrelated/', $compact ),
+    str_replace( '>Read more</a>', '>Read</a> more', $compact ),
+    str_replace( '<a class="oxy-post-title" href="/item/">Article 2030', 'Article <a class="oxy-post-title" href="/item/">2030', $compact ),
 ] as $i => $changed ) {
     check_proof( GML_Cache_Proof::verify( str_replace( $card, $changed, $token ), $expected ) === 'render_fields_changed', 'card content or role changed ' . $i );
 }

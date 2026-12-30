@@ -29,9 +29,12 @@ final class GML_Manual_Publish {
     }
     public static function state( $locking = false ) {
         global $wpdb;
-        $raw = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s" . ( $locking ? ' FOR UPDATE' : '' ), self::OPTION ) );
+        // get_var() maps an empty string to null. Only a missing row means
+        // no protection. A present but empty registry must fail closed.
+        $row = $wpdb->get_row( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name=%s" . ( $locking ? ' FOR UPDATE' : '' ), self::OPTION ) );
         if ( $wpdb->last_error !== '' ) return new WP_Error( 'gml_manual_read', 'Manual protection could not be read. AI requests are blocked until storage can be read safely.' );
-        if ( $raw === null ) return null;
+        if ( $row === null ) return null;
+        $raw = $row->option_value ?? null;
         $state = is_string( $raw ) ? @unserialize( $raw, [ 'allowed_classes' => false ] ) : false;
         if ( ! is_array( $state ) || ( $state['version'] ?? 0 ) !== 3 ) return self::validate_one( $state );
         $members = $state['batches'] ?? null;

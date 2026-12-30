@@ -235,7 +235,7 @@ if [ -f "$GML_TEST_PRODUCT_DIR/gml-translate.php" ]; then
         run_scenario php "$ROOT/manual-publish/review.php" "$review_case"
         expected_scenarios=$((expected_scenarios + 1))
     done
-    for redirect_case in valid valid308 chain missing-relation bad-chain source-generation target-generation stale-source stale-target wrong-destination foreign loop temporary source200 extra-hop target404 target500 wrong-language wrong-canonical wrong-robots no-proof bad-signature old-proof body-change header-robots noindex-target flight-target flight-source flight-relation worker-flow progress-target guard-target guard-sql guard-commit guard-lease guard-blocker manual-preserved; do
+    for redirect_case in valid valid308 chain missing-relation bad-chain source-generation target-generation stale-source stale-target wrong-destination foreign loop temporary source200 extra-hop target404 target500 wrong-language wrong-canonical wrong-robots no-proof bad-signature old-proof body-change header-robots header-repeat header-invalid header-multiple header-good header-conflict noindex-target flight-target flight-source flight-relation worker-flow progress-target guard-target guard-sql guard-commit guard-lease guard-blocker manual-preserved; do
         run_scenario php "$ROOT/cross-resource-cache-redirect.php" "$redirect_case"
         expected_scenarios=$((expected_scenarios + 1))
     done

@@ -127,14 +127,29 @@ class GML_HTML_Parser {
         $parts = preg_split( '/(<!--GMLURL_[0-9]+_[a-f0-9]{32}-->)/', $html, -1, PREG_SPLIT_DELIM_CAPTURE );
         foreach ( $parts as &$part ) {
             if ( isset( $tokens[$part] ) ) continue;
-            $decoded = html_entity_decode( $part, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
-            $key = trim( $decoded );
+            // libxml accepts numeric whitespace that PHP's HTML5 decoder
+            // leaves encoded (notably CR). Resolve only these references in
+            // the raw node, before decoding entities once, so &amp;#32; stays text.
+            $raw = $part;
+            if ( strpos( $raw, '&#' ) !== false ) {
+                $raw = preg_replace_callback(
+                    '/&#(?:0*+(9|1[023]|32)(?![0-9])|[xX]0*+([9aAcCdD]|20)(?![0-9a-fA-F]));?/',
+                    static function ( $match ) {
+                        return chr( isset( $match[2] ) ? hexdec( $match[2] ) : (int) $match[1] );
+                    },
+                    $raw
+                );
+                if ( $raw === null ) continue;
+            }
+            $decoded = html_entity_decode( $raw, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+            $edges = " \t\n\r\0\x0B\f";
+            $key = trim( $decoded, $edges );
             if ( ! array_key_exists( $key, $safe_replacements ) ) continue;
             // Trim and restore from the same representation. A separator such
             // as &#32; is whitespace only after decoding. Copy only the two
             // whitespace edges, never the decoded source text or markup.
-            $leading = strlen( $decoded ) - strlen( ltrim( $decoded ) );
-            $trailing = strlen( $decoded ) - strlen( rtrim( $decoded ) );
+            $leading = strlen( $decoded ) - strlen( ltrim( $decoded, $edges ) );
+            $trailing = strlen( $decoded ) - strlen( rtrim( $decoded, $edges ) );
             $part = substr( $decoded, 0, $leading ) . $safe_replacements[$key]
                 . ( $trailing ? substr( $decoded, -$trailing ) : '' );
         }

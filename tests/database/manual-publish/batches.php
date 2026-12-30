@@ -41,4 +41,13 @@ gml_db_assert( Guard::select( Guard::state(), $b ) === $bv['state'] && Guard::bl
 gml_db_assert( Guard::finish( $bv['token'], $b ) === true && Guard::state() === $original, 'last added batch restores original singleton' );
 gml_db_assert( Guard::finish( Guard::review()['token'], $first ) === true && Guard::state() === null, 'final Finish removes only the last batch' );
 gml_db_assert( GML_Translation_State::work_enabled() && ! queue_path() && ! $GLOBALS['gml_test_http_calls'], 'AI stays enabled with no new work' );
+// SQL get_var() conflates a blank option and an absent option.
+global $wpdb;
+gml_db_assert( Guard::exclusion_sql() === '' && ! Guard::blocked_hashes( [ $shared ] ), 'absent registry permits ordinary work' );
+gml_db_assert( $wpdb->insert( $wpdb->options, [ 'option_name' => Guard::OPTION, 'option_value' => '', 'autoload' => 'no' ] ) === 1, 'blank registry fixture' );
+gml_db_assert( is_wp_error( Guard::state() ) && Guard::blocked_hashes( [ $shared ] ) === [ $shared ] && Guard::exclusion_sql() === ' AND 1=0', 'blank registry blocks work' );
+$wpdb->query( 'START TRANSACTION' );
+gml_db_assert( is_wp_error( Guard::state( true ) ), 'locked read also fails closed' );
+$wpdb->query( 'ROLLBACK' );
+gml_db_assert( $wpdb->delete( $wpdb->options, [ 'option_name' => Guard::OPTION, 'option_value' => '' ] ) === 1 && Guard::state() === null, 'corrupt fixture stayed untouched' );
 echo "PASS: completed batches\n";
