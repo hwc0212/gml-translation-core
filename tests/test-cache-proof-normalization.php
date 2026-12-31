@@ -62,6 +62,34 @@ foreach ( [
 ] as $i => $link ) {
     check_proof( GML_Cache_Proof::verify( str_replace( $mail, $link, $sealed ), $expected ) === 'render_fields_changed', 'mail evidence absent or changed ' . $i );
 }
+
+// The caption is inside the anchor, outside the protected span. Only
+// matching address evidence can stand in for the original address.
+foreach ( [ 'Email:', 'Contact: ', 'Courriel : ', 'Почта: ' ] as $caption ) {
+    $plain = str_replace( '>test@', '>' . $caption . 'test@', $mail );
+    $masked = str_replace( $span, $caption . $span, $protected );
+    $signed = signed_proof( html_proof( '<p>' . $plain . '</p>' ), $expected );
+    $returned = str_replace( $plain, $masked, $signed );
+    check_proof( GML_Cache_Proof::verify( $returned, $expected ) === '', 'caption inside mail link retains matching evidence' );
+    foreach ( [
+        $protected, str_replace( $caption, 'Other:', $masked ),
+        str_replace( $caption, substr( $caption, -1 ) === ' ' ? rtrim( $caption ) : $caption . ' ', $masked ),
+        str_replace( $wire_link, $other_link, $masked ),
+        str_replace( $wire_label, $other_label, $masked ),
+        str_replace( [ $wire_link, $wire_label ], [ $other_link, $other_label ], $masked ),
+        str_replace( $span, '[email&#160;protected]', $masked ),
+        str_replace( $span, '<span>[email&#160;protected]</span>', $masked ),
+        str_replace( $span, $span . '!', $masked ),
+        str_replace( '<span ', '<span hidden ', $masked ),
+        str_replace( '<span ', '<span style="display:none" ', $masked ),
+        str_replace( $edge_href, '/other/', $masked ),
+        str_replace( $edge_href, 'mailto:test@example.test?subject=x', $masked ),
+    ] as $i => $changed ) {
+        check_proof( GML_Cache_Proof::verify( str_replace( $plain, $changed, $signed ), $expected ) === 'render_fields_changed', 'changed caption/evidence rejected ' . $i );
+    }
+    GML_Cache_Proof::fields( $signed, true, $why, true, $source_trace );
+    check_proof( strpos( json_encode( $source_trace ), 'test@example.test' ) === false, 'no address in caption trace' );
+}
 $readback = str_replace( $mail, $protected, $sealed );
 GML_Cache_Proof::fields( $readback, true, $why, true, $wire_trace );
 check_proof( strpos( json_encode( $wire_trace ), 'test@example.test' ) === false, 'no private address in edge trace' );

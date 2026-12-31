@@ -198,8 +198,9 @@ final class GML_Cache_Proof {
     }
 
     /** Only a self-labelled mailto link with corroborating address evidence qualifies. */
-    private static function mail_link_tag( DOMElement $link ) {
-        if ( $link->childNodes->length !== 1 ) return null;
+    private static function mail_link_tag( DOMElement $link, &$caption ) {
+        $caption = '';
+        if ( $link->childNodes->length < 1 || $link->childNodes->length > 2 ) return null;
         $href = $link->getAttribute( 'href' );
         $prefix = '/cdn-cgi/l/email-protection#';
         if ( stripos( $href, 'mailto:' ) === 0 ) {
@@ -210,6 +211,16 @@ final class GML_Cache_Proof {
         if ( $target === null ) return null;
 
         $label = $link->firstChild;
+        // A short caption may share the anchor with the address. The edge
+        // replaces only the address with a span. Keep the exact caption in
+        // the text stream, and still require matching link and label evidence.
+        $caption_pattern = '\A\p{L}[\p{L}\p{M} -]{0,39}:[ \t]*';
+        if ( $label->nextSibling ) {
+            if ( $label->nodeType !== XML_TEXT_NODE || ! ( $label->nextSibling instanceof DOMElement )
+                || ! preg_match( '/' . $caption_pattern . '\z/u', $label->nodeValue ) ) return null;
+            $caption = $label->nodeValue;
+            $label = $label->nextSibling;
+        }
         if ( $label instanceof DOMElement ) {
             if ( $label->nodeName !== 'span' || $label->childNodes->length !== 1
                 || $label->firstChild->nodeType !== XML_TEXT_NODE || $label->hasAttribute( 'style' )
@@ -222,6 +233,11 @@ final class GML_Cache_Proof {
                 || ! in_array( $text, [ "[email\u{00a0}protected]", '[email protected]' ], true ) ) return null;
             $visible = self::address_tag( $owner->getAttribute( 'data-cfemail' ), true );
         } else {
+            if ( $label === $link->firstChild && $label->nodeType === XML_TEXT_NODE
+                && preg_match( '/' . $caption_pattern . '/u', $text, $match ) ) {
+                $caption = $match[0];
+                $text = substr( $text, strlen( $caption ) );
+            }
             $visible = self::address_tag( $text, false );
         }
         return $visible !== null && hash_equals( $target, $visible ) ? $target : null;
@@ -302,12 +318,12 @@ final class GML_Cache_Proof {
                 $parts[] = [ 'card', $identity ];
                 if ( $collect ) $paths[] = $node->getNodePath();
             }
-            $mail = ! $svg && $tag === 'a' ? self::mail_link_tag( $node ) : null;
+            $mail = ! $svg && $tag === 'a' ? self::mail_link_tag( $node, $caption ) : null;
             if ( $mail !== null ) {
                 // Preserve the position and surrounding inline whitespace. The NUL
                 // delimiters cannot be supplied by an HTML text node.
                 if ( $collect && $path === '' ) $path = $node->firstChild->getNodePath();
-                $flow .= "\0mail:" . $mail . "\0";
+                $flow .= $caption . "\0mail:" . $mail . "\0";
             } else {
                 foreach ( $node->childNodes as $child ) $walk( $child, $depth + 1, $svg, $svg_text );
             }

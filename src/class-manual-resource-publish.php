@@ -168,7 +168,25 @@ final class GML_Manual_Resource_Publish {
         }
         if ( $initial ) { $s['hashes'] = array_keys( $seeds ); sort( $s['hashes'] ); }
         if ( ! self::hashes_valid( $s['hashes'] ) || count( $seeds ) > GML_Manual_Publish::MAX_HASHES ) return self::error( 'limit', 'Source identity limit reached. Protection was kept.' );
-        $hashes = $s['hashes']; $tm = []; $queue = []; $live = [];
+        // Match the worker's dynamic membership fence as well as the retained
+        // identities. A legacy or racing manifest can contain an unrecorded key.
+        // Never narrow the guard to today's languages or to the visible refs.
+        $members = [];
+        if ( ! $initial ) {
+            $where = self::membership_sql( $s, 'm', 's' );
+            $manifest = GML_Resource_Manifest_Store::manifest_table();
+            $relation = GML_Resource_Manifest_Store::relation_table();
+            $limit = GML_Manual_Publish::MAX_HASHES + 1;
+            $members = $wpdb->get_col(
+                "SELECT DISTINCT s.source_hash FROM $manifest m STRAIGHT_JOIN $relation s
+                 ON s.resource_id=m.id AND s.manifest_generation=m.manifest_generation
+                 WHERE ($where) ORDER BY s.source_hash LIMIT $limit" . ( $locking ? ' FOR UPDATE' : '' )
+            );
+            if ( $wpdb->last_error !== '' || ! self::hashes_valid( $members ) ) return self::error( 'read', 'Protected inventory membership could not be confirmed within its limit.' );
+        }
+        $hashes = array_values( array_unique( array_merge( $s['hashes'], $members ) ) );
+        if ( ! self::hashes_valid( $hashes ) ) return self::error( 'limit', 'Combined protection exceeds the source limit. Protection was kept.' );
+        $tm = []; $queue = []; $live = [];
         if ( $hashes ) {
             $slots = implode( ',', array_fill( 0, count( $hashes ), '%s' ) ); $lock = $locking ? ' FOR UPDATE' : '';
             $tm = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$wpdb->prefix}gml_index WHERE source_hash IN ($slots) ORDER BY id LIMIT 12001$lock", $hashes ), ARRAY_A );
@@ -197,7 +215,7 @@ final class GML_Manual_Resource_Publish {
         if ( $inspection_page ) $live_keys = $needed; // Preserve dual origins before queued tuples replace their live entry.
         foreach ( $queue as $r ) { $k = $r['source_hash'] . '|' . $r['source_lang'] . '|' . $r['target_lang']; if ( ! isset( $valid[$k] ) ) $needed[$k] = [ 'source_hash' => $r['source_hash'], 'source_lang' => $r['source_lang'], 'target_lang' => $r['target_lang'], 'origin' => 'queued' ]; }
         ksort( $needed );
-        $v = [ 'state' => $s, 'resources' => $resources, 'configuration' => $config['rows'], 'sources' => array_values( $seeds ), 'tm' => $tm, 'queue' => $queue, 'remaining' => array_values( $needed ), 'unregistered_sources' => array_values( array_diff( array_keys( $seeds ), $s['hashes'] ) ) ];
+        $v = [ 'state' => $s, 'members' => $members, 'resources' => $resources, 'configuration' => $config['rows'], 'sources' => array_values( $seeds ), 'tm' => $tm, 'queue' => $queue, 'remaining' => array_values( $needed ), 'unregistered_sources' => array_values( array_diff( array_keys( $seeds ), $s['hashes'] ) ) ];
         if ( $inspection_page ) return self::remaining_page( $v, $live_keys, $inspection_page );
         $v['token'] = self::token( $v ); return $v;
     }
@@ -266,6 +284,8 @@ final class GML_Manual_Resource_Publish {
             foreach ( [ $r['source_lang'], $r['target_lang'] ] as $code ) if ( ! preg_match( '/^[a-zA-Z0-9_-]{1,10}$/D', $code ) ) return $error;
             $items[$k] = [
                 'origins' => isset( $live_keys[$k] ) && $r['origin'] === 'queued' ? [ 'live', 'queued' ] : [ $r['origin'] ],
+                'batch_member' => in_array( $h, $v['members'], true ),
+                'registered' => in_array( $h, $v['state']['hashes'], true ),
                 'target_current' => in_array( $r['target_lang'], $v['state']['languages'], true ),
                 'source_current' => $r['source_lang'] === $v['state']['source_lang'],
                 'tm' => [], 'queue' => [],

@@ -97,13 +97,34 @@ foreach ( $base['resources'] as $n => $res ) {
 gml_db_assert( $complete === array_merge( array_fill(0,4,140), array_fill(0,4,151), array_fill(0,4,101), array_fill(0,4,67) ), '16 complete synthetic membership joins, independent of the remaining set' );
 $live_text = 'Shared selection guide';
 $live = md5( $live_text );
-$state['hashes'][] = $live;
 function gap_rel( $key, $status, $gen, $h, $text ) {
     global $now,$r;
     $id = gap_manifest( $key, $status );
     gap_insert( $r, [ 'resource_id' => $id, 'manifest_generation' => $gen, 'source_hash' => $h, 'source_text' => $text, 'created_at' => $now ] );
     return $id;
 }
+
+if ( $scenario === 'dynamic' ) {
+    // Simulate an older guard without a subsequently discovered inventory key.
+    // The worker still excludes it through membership, even if no text was stored.
+    $entry = $entries[3];
+    gap_sql( $wpdb->prepare( "UPDATE $m SET object_id=%d, taxonomy=%s WHERE id=%d", $entry['id'], $entry['taxonomy'], $mid ) );
+    gap_insert( $wpdb->options, [ 'option_name'=>GML_Manual_Publish::OPTION, 'option_value'=>serialize( $state ), 'autoload'=>'no' ] );
+    $before = GML_Manual_Publish::review();
+    gml_db_assert( $before['remaining'] === [], 'complete baseline' );
+    gap_insert( $r, [ 'resource_id'=>$mid, 'manifest_generation'=>2, 'source_hash'=>$live, 'created_at'=>$now ] );
+    gml_db_assert( GML_Manual_Publish::blocked_hashes( [ $live ] ) === [ $live ], 'worker covers dynamic identity' );
+    gml_db_assert( is_wp_error( GML_Manual_Publish::finish( $before['token'] ) ), 'late reference closes old confirmation' );
+    gap_queue( $live, $live_text, 'fr', 'pending', 'text', 8, 0 );
+    $view = gap_read();
+    $fr = $view['items'][$live.'|en|fr'];
+    gml_db_assert( $view['total'] === 4 && $fr['batch_member'] && ! $fr['registered'] && $fr['origins'] === [ 'live', 'queued' ], 'four gaps, one overlapping queue row' );
+    $fresh = GML_Manual_Publish::review();
+    gml_db_assert( is_wp_error( GML_Manual_Publish::finish( $fresh['token'] ) ) && GML_Manual_Publish::state() === $state, 'fresh confirmation cannot release the dynamic source' );
+    echo "PASS: completed dynamic\n";
+    return;
+}
+$state['hashes'][] = $live;
 gap_rel( 'post:page:800', 'excluded', 2, $live, $live_text );
 gap_rel( 'post:page:801', 'permanent_redirect', 2, $live, $live_text );
 gap_rel( 'post:page:802', 'complete', 1, $live, $live_text );
