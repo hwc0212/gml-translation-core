@@ -252,7 +252,7 @@ final class GML_Translation_Memory {
         return $saved!==false;
     }
 
-    public static function delete_by_id( $id, $expected = '' ) {
+    public static function delete_by_id( $id, $expected = '', $guard = null ) {
         global $wpdb;
         $id = (int) $id;
         if ( $id < 1 ) return false;
@@ -261,7 +261,8 @@ final class GML_Translation_Memory {
         $row = self::edit_snapshot( $id );
         if ( ! $row ) return false;
         if ( $expected !== '' && ! hash_equals( self::edit_token( $row ), $expected ) ) return false;
-        $mutate = static function () use ( $wpdb, $table, $id, $expected ) {
+        $mutate = static function () use ( $wpdb, $table, $id, $expected, $guard ) {
+            if ( $guard !== null && call_user_func( $guard ) !== true ) return false;
             if ( $expected !== '' ) {
                 $current = $wpdb->get_row(
                     $wpdb->prepare( "SELECT * FROM $table WHERE id=%d FOR UPDATE", $id ),

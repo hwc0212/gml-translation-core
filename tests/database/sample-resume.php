@@ -100,7 +100,7 @@ gml_db_assert( $before === $wpdb->get_results( "CHECKSUM TABLE $table, {$wpdb->p
 
 GML_Translation_Controls::pause( 'es' );
 $_REQUEST = [ 'gml_translation_nonce' => wp_create_nonce( 'gml_translation_action' ) ];
-gml_db_assert( GML_Translation_Controls::handle_request( [ 'gml_global_action' => 'resume_sample' ] ) === true, 'nonce-protected sample resume succeeds after global and language pause' );
+gml_db_assert( GML_Translation_Controls::handle_request( [ 'gml_global_action' => 'resume_sample', 'gml_sample_snapshot'=>GML_Translation_Controls::sample_status()['snapshot'] ] ) === true, 'nonce-protected sample resume succeeds after global and language pause' );
 $languages = get_option( 'gml_languages' );
 gml_db_assert( ! get_option( 'gml_translation_paused' ) && $languages[0]['paused'] && $languages[1]['paused'], 'sample resume preserves ordinary language pauses' );
 gml_db_assert( get_option( 'gml_translation_retry_sample_ids' ) === $sample && wp_next_scheduled( 'gml_process_queue' ), 'resume keeps sample scope and schedules before unpausing' );

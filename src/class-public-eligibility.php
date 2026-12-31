@@ -109,6 +109,8 @@ final class GML_Public_Eligibility {
                 $languages[ $lang ]['page_readiness'] = $page_policy;
             }
 
+            foreach ( $languages as &$language_status ) $language_status['source_indexable'] = ! empty( $indexable[$key] );
+            unset( $language_status );
             $eligible = [];
             foreach ( $languages as $lang => $status ) {
                 if ( ! empty( $status['public_eligible'] ) ) $eligible[ $lang ] = $status['url'];

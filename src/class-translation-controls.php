@@ -23,8 +23,9 @@ class GML_Translation_Controls {
             if ( isset( $post['gml_lang_action'] ) && $lang === '' ) return new WP_Error( 'invalid_language', 'Choose a configured language.' );
             if ( in_array( $action, [ 'start_all', 'start_lang' ], true ) ) return self::start( $lang );
             if ( in_array( $action, [ 'pause_all', 'pause_lang' ], true ) ) return self::pause( $lang );
-            if ( $action === 'resume_sample' ) return self::resume_sample();
-            if ( $action === 'pause_sample' ) return self::pause_sample();
+            if ( $action === 'resume_sample' ) return self::resume_sample( $post['gml_sample_snapshot'] ?? '' );
+            if ( $action === 'restore_sample' ) return self::change_sample( true, $post['gml_sample_snapshot'] ?? '' );
+            if ( $action === 'pause_sample' ) return self::pause_sample( $post['gml_sample_snapshot'] ?? '' );
             return new WP_Error( 'invalid_action', 'Invalid translation action.' );
         }
         return null;
@@ -64,66 +65,138 @@ class GML_Translation_Controls {
         return true;
     }
 
-    /** Read at most one approved sample; never scan the full translation queue. */
     public static function sample_status() {
-        $raw = (array) get_option( GML_Queue_Processor::SAMPLE_OPTION, [] );
-        $state = [ 'active' => ! empty( $raw ), 'valid' => false, 'total' => count( $raw ), 'remaining' => 0, 'language' => '', 'paused' => GML_Translation_Queue_Scope::sample_paused() ];
-        if ( ! $raw || count( $raw ) > GML_Queue_Processor::RETRY_LIMIT ) return $state;
-        $ids = array_values( array_unique( array_filter( array_map( 'intval', $raw ), static function( $id ) { return $id > 0; } ) ) );
-        if ( count( $ids ) !== count( $raw ) ) return $state;
+        return GML_Translation_Queue_Scope::sample_status();
+    }
+
+    public static function resume_sample( $expected = null ) {
+        return self::change_sample( false, $expected );
+    }
+
+    /** The same lease as retry selection and dispatch, including during WP-Cron registration. */
+    private static function change_sample( $restore, $expected ) {
         global $wpdb;
-        $rows = $wpdb->get_results( "SELECT target_lang, status, attempts FROM {$wpdb->prefix}gml_queue WHERE id IN (" . implode( ',', $ids ) . ')' );
-        if ( ! is_array( $rows ) ) return $state;
-        $targets = array_values( array_unique( array_column( $rows, 'target_lang' ) ) );
-        if ( count( $targets ) !== 1 ) return $state;
-        $state['language'] = $targets[0];
-        foreach ( (array) get_option( 'gml_languages', [] ) as $language ) {
-            if (
-                ( $language['code'] ?? '' ) === $state['language']
-                && ( ! isset( $language['enabled'] ) || $language['enabled'] )
-                && ( ! class_exists( 'GML_Language_Utils' ) || ! GML_Language_Utils::is_external_language( $language ) )
-            ) {
-                $state['valid'] = true;
+        if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Unauthorized' );
+        $lock = GML_Queue_Processor::LOCK_OPTION;
+        $lease = GML_Atomic_Option_Lock::acquire( $lock, 30 );
+        if ( ! $lease ) return new WP_Error( 'sample_busy', 'The current translation batch is still finishing. Try again after it stops.' );
+        $marker = GML_Queue_Processor::SAMPLE_OPTION;
+        $normal = GML_Translation_Queue_Scope::NORMAL_OPTION;
+        $paused = GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION;
+        $global = 'gml_translation_paused';
+        $reason = 'gml_translation_pause_reason';
+        $keys = [ $marker, $normal, $paused, $global, $reason, GML_Manual_Translation::JOB, 'notoptions', 'alloptions' ];
+        $changed = new WP_Error( 'sample_changed', 'The retry sample or its settings changed. Refresh and review the current sample.' );
+        $failed = new WP_Error( 'sample_write_failed', 'The retry sample could not be updated safely. Check database health and reload.' );
+        $transaction = false;
+        try {
+            foreach ( $keys as $key ) wp_cache_delete( $key, 'options' );
+            $sample = self::sample_status();
+            if ( ! $sample['snapshot'] || ( $restore && $sample['valid'] ) || ( ! $restore && ( ! $sample['valid'] || $sample['missing'] ) ) ) {
+                return new WP_Error( 'invalid_sample', 'This sample cannot perform that action. Check its language pair and queue records.' );
             }
-        }
-        foreach ( $rows as $row ) {
-            if ( in_array( $row->status, [ 'pending', 'processing' ], true ) && (int) $row->attempts < 3 ) $state['remaining']++;
-        }
-        return $state;
-    }
-
-    public static function resume_sample() {
-        if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Unauthorized' );
-        if ( ! GML_Translation_State::multilingual_enabled() || ! GML_Translation_State::ai_available() ) {
-            return new WP_Error( 'ai_unavailable', 'Enable the multilingual site and configure AI Translation first.' );
-        }
-        if ( GML_Queue_Processor::circuit_is_open() ) {
-            return new WP_Error( 'safety_pause', 'Translation is safety-paused. Test the saved AI connection and retry a limited language sample first.' );
-        }
-        $sample = self::sample_status();
-        if ( ! $sample['active'] || ! $sample['valid'] ) return new WP_Error( 'invalid_sample', 'No valid limited sample is available for an enabled language.' );
-        $lock = GML_Atomic_Option_Lock::get( GML_Queue_Processor::LOCK_OPTION );
-        if ( ! empty( $lock['token'] ) && (int) ( $lock['expires'] ?? 0 ) > time() ) {
-            return new WP_Error( 'sample_busy', 'The current translation batch is still finishing. Try again after it stops.' );
-        }
-        if ( ! $sample['remaining'] ) {
-            GML_Translation_Queue_Scope::finish_sample();
+            if ( $restore || $expected !== null ) {
+                if ( ! is_string( $expected ) || ! hash_equals( $sample['snapshot'], $expected ) ) return $changed;
+            }
+            if ( ! $restore ) {
+                if ( ! GML_Translation_State::multilingual_enabled() || ! GML_Translation_State::ai_available() ) {
+                    return new WP_Error( 'ai_unavailable', 'Enable the multilingual site and configure AI Translation first.' );
+                }
+                if ( GML_Queue_Processor::circuit_is_open() ) return new WP_Error( 'safety_pause', 'Translation is safety-paused. Test the saved AI connection first.' );
+                if ( ! $sample['remaining'] ) {
+                    if ( ! GML_Atomic_Option_Lock::refresh( $lock, $lease, 30 ) ) return $changed;
+                    return GML_Translation_Queue_Scope::finish_sample() ? true : $failed;
+                }
+                if ( ! GML_Queue_Processor::ensure_scheduled() ) return new WP_Error( 'schedule_failed', 'WordPress could not schedule translation. Pause settings were kept.' );
+            }
+            // Do not publish a half-restored marker or partially release the ordinary queue.
+            $table = $wpdb->prefix . 'gml_queue';
+            $engines = $wpdb->get_var( $wpdb->prepare(
+                "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (%s,%s) AND ENGINE='InnoDB'",
+                $wpdb->options, $table
+            ) );
+            if ( (int) $engines !== 2 || (string) $wpdb->get_var( 'SELECT @@in_transaction' ) !== '0'
+                || $wpdb->query( 'START TRANSACTION' ) === false ) return $failed;
+            $transaction = true;
+            $fresh = GML_Translation_Queue_Scope::sample_status( true );
+            if ( ! hash_equals( $sample['snapshot'], $fresh['snapshot'] ) || ! GML_Atomic_Option_Lock::refresh( $lock, $lease, 30 ) ) return $changed;
+            if ( $restore ) {
+                $pending = GML_Manual_Translation::pending_id_from_storage( $job );
+                if ( is_wp_error( $pending ) ) return $pending;
+                if ( in_array( $job['state'] ?? '', [ 'accepted', 'generating', 'waiting' ], true )
+                    && in_array( (int) $job['id'], $fresh['unfinished'], true ) ) {
+                    if ( $pending ) return new WP_Error( 'sample_busy', 'An explicit translation request needs review before releasing this sample.' );
+                    // A paused site may never run the worker to retire an expired
+                    // request. Close only this job, in the same release transaction.
+                    if ( ! GML_Manual_Translation::transition( $job, 'failed', [ 'error'=>'manual_expired' ] ) ) return $failed;
+                }
+                $ids = $fresh['unfinished'];
+                if ( class_exists( 'GML_Manual_Holds' ) ) {
+                    foreach ( $ids as $id ) if ( GML_Manual_Holds::frozen( $id ) ) return $changed;
+                }
+                // Preserve the original attempts, prior diagnostic, translations and terminal rows.
+                if ( $ids && count( $ids ) !== $wpdb->query(
+                    "UPDATE $table SET status='failed', error_message=COALESCE(NULLIF(error_message,''),'[sample_released] Retry cancelled by administrator.')
+                     WHERE status IN ('pending','processing') AND id IN (" . implode( ',', $ids ) . ')'
+                ) ) return $failed;
+                if ( ! self::save_switch( $normal, GML_Translation_Queue_Scope::normal_enabled() ) ) return $failed;
+                if ( 1 !== $wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name=%s AND BINARY option_value=BINARY %s",
+                    $marker, maybe_serialize( get_option( $marker ) ) ) ) || false === $wpdb->delete( $wpdb->options, [ 'option_name'=>$paused ] ) ) return $failed;
+            } else {
+                // Scheduling invokes third-party hooks. Recheck after locking the current options.
+                if ( ! GML_Translation_State::multilingual_enabled() || ! GML_Translation_State::ai_available()
+                    || GML_Queue_Processor::circuit_is_open() ) return $changed;
+                $ordinary = ! get_option( $global, false ) && GML_Translation_Queue_Scope::normal_enabled();
+                if ( ! self::save_switch( $normal, $ordinary ) || ! self::save_switch( $paused, false ) || ! self::save_switch( $global, false )
+                    || false === $wpdb->delete( $wpdb->options, [ 'option_name'=>$reason ] ) ) return $failed;
+            }
+            if ( ! GML_Atomic_Option_Lock::refresh( $lock, $lease, 30 ) || false === $wpdb->query( 'COMMIT' ) ) return $failed;
+            $transaction = false;
+            if ( $restore ) GML_Queue_Processor::clear_readiness_cache();
+            GML_Translation_Activity::record( $restore ? 'sample_released' : 'sample_resumed', [
+                'language'=>$sample['language'], 'items'=>count( $sample['unfinished'] ), 'actor'=>get_current_user_id(),
+            ] );
             return true;
+        } finally {
+            if ( $transaction ) $wpdb->query( 'ROLLBACK' );
+            foreach ( $keys as $key ) wp_cache_delete( $key, 'options' );
+            GML_Atomic_Option_Lock::release( $lock, $lease );
         }
-        if ( ! GML_Queue_Processor::ensure_scheduled() ) return new WP_Error( 'schedule_failed', 'WordPress could not schedule translation. Pause settings were kept.' );
-        // Resuming a sample never implicitly resumes ordinary pending work.
-        update_option( GML_Translation_Queue_Scope::NORMAL_OPTION, (int) ( ! get_option( 'gml_translation_paused', false ) && GML_Translation_Queue_Scope::normal_enabled() ), false );
-        update_option( GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION, 0, false );
-        update_option( 'gml_translation_paused', false, false );
-        delete_option( 'gml_translation_pause_reason' );
-        GML_Translation_Activity::record( 'sample_resumed', [ 'language' => $sample['language'], 'items' => $sample['remaining'], 'actor' => get_current_user_id() ] );
-        return true;
     }
 
-    public static function pause_sample() {
+    /** Write directly inside the transaction. Publish option cache invalidations after commit. */
+    private static function save_switch( $key, $enabled ) {
+        global $wpdb;
+        return false !== $wpdb->query( $wpdb->prepare(
+            "INSERT INTO {$wpdb->options} (option_name,option_value,autoload) VALUES (%s,%d,'no')
+             ON DUPLICATE KEY UPDATE option_value=VALUES(option_value)", $key, (int) $enabled
+        ) );
+    }
+
+    public static function pause_sample( $expected = null ) {
         if ( ! current_user_can( 'manage_options' ) ) return new WP_Error( 'forbidden', 'Unauthorized' );
-        update_option( GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION, 1, false );
-        if ( ! GML_Translation_Queue_Scope::has_work_scope() ) GML_Queue_Processor::unschedule_cron();
+        global $wpdb;
+        $marker = GML_Queue_Processor::SAMPLE_OPTION;
+        $pause = GML_Translation_Queue_Scope::SAMPLE_PAUSED_OPTION;
+        $raw = get_option( $marker, [] );
+        $changed = new WP_Error( 'sample_changed', 'The retry sample changed or could not be paused. Reload and review it.' );
+        if ( ! $raw || ! GML_Translation_Queue_Scope::sample_options_current( false, $registration ) || ! $registration ) return $changed;
+        if ( $expected !== null && ( ! is_string( $expected )
+            || ! hash_equals( GML_Translation_Queue_Scope::pause_snapshot( $registration, $raw ), $expected ) ) ) return $changed;
+        // A pause must not wait for the worker to release its lease. Bind
+        // the switch write to the still-current marker in one statement.
+        $written = $wpdb->query( $wpdb->prepare(
+            "INSERT INTO {$wpdb->options} (option_name,option_value,autoload)
+             SELECT %s,'1','no' FROM {$wpdb->options} m
+             WHERE m.option_id=%d AND m.option_name=%s AND BINARY m.option_value=BINARY %s
+             ON DUPLICATE KEY UPDATE option_value='1'",
+            $pause, $registration, $marker, maybe_serialize( $raw )
+        ) );
+        if ( ! $written ) return $changed;
+        foreach ( [ $pause, 'alloptions', 'notoptions' ] as $key ) wp_cache_delete( $key, 'options' );
+        if ( ! GML_Translation_Queue_Scope::has_work_scope() && GML_Manual_Translation::pending_id_from_storage() === 0 ) {
+            GML_Queue_Processor::unschedule_cron();
+        }
         return true;
     }
 

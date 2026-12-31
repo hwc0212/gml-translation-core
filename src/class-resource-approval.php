@@ -189,37 +189,22 @@ final class GML_Resource_Approval {
         $target = $status['target_lang'];
         $relations = GML_Resource_Manifest_Store::relation_table();
         $index = $wpdb->prefix . 'gml_index';
+        $queue = $wpdb->prefix . 'gml_queue';
+        $source_text = GML_Resource_Manifest_Store::source_text_sql();
         $rows = $wpdb->get_results( $wpdb->prepare(
             "SELECT s.source_hash,s.context_type,s.context_key,s.critical,
-                    i.source_text,i.translated_text,i.status AS translation_status
+                    $source_text AS source_text,i.translated_text,i.status AS translation_status
              FROM $relations s
              LEFT JOIN $index i ON i.source_hash=s.source_hash AND i.source_lang=%s AND i.target_lang=%s AND i.status IN ('auto','manual')
+             LEFT JOIN $queue q ON q.id=(SELECT MAX(q2.id) FROM $queue q2 WHERE q2.source_hash=s.source_hash AND q2.source_lang=%s AND q2.target_lang=%s AND q2.context_type=s.context_type)
              WHERE s.resource_id=%d AND s.manifest_generation=%d
              ORDER BY s.critical DESC,s.id ASC LIMIT %d OFFSET %d",
-            $source, $target, $status['resource_id'], $status['manifest_generation'], $per_page, $offset
+            $source, $target, $source, $target, $status['resource_id'], $status['manifest_generation'], $per_page, $offset
         ) );
-
-        $missing = [];
+        if ( $wpdb->last_error !== '' ) return new WP_Error( 'gml_review_source_read', 'The current source inventory could not be read. No completeness claim can be made.' );
         foreach ( (array) $rows as $row ) {
-            if ( $row->source_text === null || $row->source_text === '' ) $missing[] = $row->source_hash;
-        }
-        $queue_sources = [];
-        if ( $missing ) {
-            $queue = $wpdb->prefix . 'gml_queue';
-            $placeholders = implode( ',', array_fill( 0, count( $missing ), '%s' ) );
-            $query_args = array_merge( [ $source, $target ], $missing );
-            $queued = $wpdb->get_results( $wpdb->prepare(
-                "SELECT source_hash,MAX(source_text) AS source_text FROM $queue
-                 WHERE source_lang=%s AND target_lang=%s AND source_hash IN ($placeholders)
-                 GROUP BY source_hash",
-                $query_args
-            ) );
-            foreach ( (array) $queued as $row ) $queue_sources[ $row->source_hash ] = (string) $row->source_text;
-        }
-        foreach ( (array) $rows as $row ) {
-            if ( $row->source_text === null || $row->source_text === '' ) {
-                $row->source_text = $queue_sources[ $row->source_hash ] ?? '';
-            }
+            $row->source_available = $row->source_text !== null;
+            $row->source_text = $row->source_text ?? '';
         }
 
         $status['label'] = self::resource_label( $status );
@@ -442,6 +427,7 @@ final class GML_Resource_Approval {
                 throw new RuntimeException( 'cache_invalidation_failed' );
             }
             if ( false === self::transaction_command( 'COMMIT' ) ) throw new RuntimeException( 'commit_failed' );
+            GML_Page_Cache::after_commit();
         } catch ( Throwable $error ) {
             self::transaction_command( 'ROLLBACK', false );
             if ( $error->getMessage() === 'snapshot_conflict' ) {
@@ -576,6 +562,7 @@ final class GML_Resource_Approval {
             'variant' => (string) $row->variant,
             'target_lang' => self::normalize_language( $lang ),
             'machine_status' => $machine,
+            'machine_reasons' => GML_Resource_Readiness::explain_status_row( $row ),
             'review_status' => $review_status,
             'decision' => $decision,
             'snapshot_matches' => $snapshot_matches,

@@ -10,9 +10,34 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 require_once __DIR__ . '/class-translation-text.php';
+require_once __DIR__ . '/class-manual-publish.php';
 
 class GML_Translation_Translator {
 	const MAX_SOURCE_BYTES = 32768;
+
+    private $enqueue_subject = null;
+    private $full_read_failed = false;
+
+    /** Full reads keep their array return contract for gettext callers. */
+    public function full_dictionary_read_failed() {
+        return $this->full_read_failed;
+    }
+
+    /** An empty result is valid. Read the error before any other WP query can reset it. */
+    private function dictionary_rows( $query ) {
+        global $wpdb;
+        if ( ! is_string( $query ) || $query === '' ) return null;
+        $suppress = method_exists( $wpdb, 'suppress_errors' );
+        if ( $suppress ) $previous = $wpdb->suppress_errors();
+        try {
+            $rows = $wpdb->get_results( $query );
+            return is_array( $rows ) && ( $wpdb->last_error ?? '' ) === '' ? $rows : null;
+        } catch ( Throwable $error ) {
+            return null;
+        } finally {
+            if ( $suppress ) $wpdb->suppress_errors( $previous );
+        }
+    }
 
     private static $memory_cache = [];
 	private static $known_missing = [];
@@ -33,6 +58,7 @@ class GML_Translation_Translator {
         $target_lang  = sanitize_key( $target_lang );
         $nodes        = is_array( $parsed['nodes'] ?? null ) ? $parsed['nodes'] : [];
         $replacements = [];
+        unset( $parsed['dictionary_read_failed'] );
         if ( $discovery ) $parsed['enqueue_result'] = 0;
         if ( empty( $nodes ) || $target_lang === '' ) {
             $parsed['replacements'] = [];
@@ -58,9 +84,19 @@ class GML_Translation_Translator {
             }
         }
 
+        $subject = $parsed['resource'] ?? ( class_exists( 'GML_Resource_Identity' ) ? GML_Resource_Identity::current_public() : null );
+        $observed = GML_Manual_Publish::observe_resource( $subject, array_keys( $unique ) );
 		$dictionary = $this->load_dictionary_for_hashes( $source_lang, $target_lang, array_keys( $unique ) );
+        if ( $dictionary === null ) {
+            // Never interpret a partial read as missing text, even during discovery.
+            $parsed['dictionary_read_failed'] = true;
+            $parsed['replacements'] = [];
+            if ( $discovery ) $parsed['enqueue_result'] = false;
+            return $parsed;
+        }
         $uncached   = [];
         $subject=$parsed['resource']??(class_exists('GML_Resource_Identity')?GML_Resource_Identity::current_public():null);
+        $this->enqueue_subject = $subject;
         $kept=class_exists('GML_Item_Resolution')?GML_Item_Resolution::kept_hashes($subject,$target_lang):[];
         foreach ( $unique as $hash => $item ) {
             if(isset($kept[$hash]) && $kept[$hash]['context_type']===$item['context_type'] && hash_equals($kept[$hash]['source_digest'],hash('sha256',$item['text']))) {
@@ -72,7 +108,8 @@ class GML_Translation_Translator {
             }
         }
 
-        if ( $uncached && $this->ai_translation_available()
+        if ( ! is_wp_error( $observed ) && $uncached && ( $discovery || apply_filters( 'gml_translation_frontend_enqueue', true ) )
+            && $this->ai_translation_available()
             && ( ! get_option( 'gml_translation_paused', false ) || $discovery )
             && ! is_array( get_option( 'gml_translation_circuit_breaker', false ) ) ) {
             $enqueued = $this->enqueue_missing( $uncached, $source_lang, $target_lang );
@@ -97,6 +134,9 @@ class GML_Translation_Translator {
         // Legacy queues lack a unique key. Never wait on a competing page request.
         if ( (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) !== 1 ) return false;
         try {
+            $blocked = GML_Manual_Publish::blocked_hashes( array_keys( $uncached ), $this->enqueue_subject, $source_lang, $target_lang );
+            $uncached = array_diff_key( $uncached, array_fill_keys( $blocked, true ) );
+            if ( ! $uncached ) return 0;
             $queue_table    = $wpdb->prefix . 'gml_queue';
             $already_queued = [];
             foreach ( array_chunk( array_keys( $uncached ), 500 ) as $hashes ) {
@@ -177,13 +217,14 @@ class GML_Translation_Translator {
 		$table = $wpdb->prefix . 'gml_index';
 		foreach ( array_chunk( $missing, 500 ) as $chunk ) {
 			$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
-			$rows = $wpdb->get_results( $wpdb->prepare(
+			$rows = $this->dictionary_rows( $wpdb->prepare(
 				"SELECT source_hash, translated_text FROM $table
 				 WHERE source_hash IN ($placeholders)
 				 AND source_lang = %s AND target_lang = %s AND status IN ('auto','manual')",
 				array_merge( $chunk, [ $source_lang, $target_lang ] )
 			) );
-			foreach ( (array) $rows as $row ) {
+			if ( $rows === null ) return null;
+			foreach ( $rows as $row ) {
 				$translated = (string) $row->translated_text;
 				self::$memory_cache[ $pair ][ $row->source_hash ] = strpos( $translated, '<' ) !== false
 					? GML_Translation_Text::plain_text( $translated )
@@ -205,18 +246,23 @@ class GML_Translation_Translator {
     }
 
     public function get_dictionary( $target_lang ) {
+        $this->full_read_failed = false;
 		global $wpdb;
 		$source_lang = sanitize_key( get_option( 'gml_source_lang', 'en' ) );
         $target_lang = sanitize_key( $target_lang );
 		$pair = self::pair_key( $source_lang, $target_lang );
 		if ( empty( self::$dict_loaded[ $pair ] ) ) {
 			$table = $wpdb->prefix . 'gml_index';
-			$rows  = $wpdb->get_results( $wpdb->prepare(
+			$rows  = $this->dictionary_rows( $wpdb->prepare(
 				"SELECT source_hash, translated_text FROM $table
 				 WHERE source_lang = %s AND target_lang = %s AND status IN ('auto','manual')",
 				$source_lang,
 				$target_lang
 			) );
+			if ( $rows === null ) {
+				$this->full_read_failed = true;
+				return [];
+			}
 			self::$memory_cache[ $pair ] = [];
 			foreach ( (array) $rows as $row ) {
 				$translated = (string) $row->translated_text;
@@ -242,14 +288,11 @@ class GML_Translation_Translator {
         ], true );
         if ( false === $saved ) return false;
 
-		$pair = self::pair_key( $source_lang, $target_lang );
-        if ( isset( self::$memory_cache[ $pair ] ) ) {
-            $clean = (string) $translated_text;
-			self::$memory_cache[ $pair ][ $hash ] = strpos( $clean, '<' ) !== false
-                ? GML_Translation_Text::plain_text( $clean )
-                : $clean;
-			unset( self::$known_missing[ $pair ][ $hash ] );
-        }
+        // A successful upsert may have skipped a protected manual value.
+        // Never publish the attempted value into request-local dictionaries.
+        // Reload just this key on demand, or refresh a full dictionary on its next read.
+        $pair = self::pair_key( $source_lang, $target_lang );
+        unset( self::$memory_cache[ $pair ][ $hash ], self::$known_missing[ $pair ][ $hash ], self::$dict_loaded[ $pair ] );
         wp_cache_delete( 'gml_dict_' . $source_lang . '_' . $target_lang, 'gml_translate' );
         return true;
     }

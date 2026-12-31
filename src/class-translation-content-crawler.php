@@ -21,7 +21,8 @@ class GML_Translation_Content_Crawler {
 	const LOCK_OPTION            = 'gml_translation_crawl_lock';
 	const LOCK_TTL               = 300;
 
-	public function __construct() {
+	public function __construct( $register = true ) {
+        if ( ! $register ) return;
 		add_action( static::CRON_HOOK, [ $this, 'crawl_batch' ] );
 		add_action( static::INCREMENTAL_CRON_HOOK, [ $this, 'discover_changed_content' ] );
 		add_filter( 'cron_schedules', [ static::class, 'add_schedule' ] );
@@ -136,11 +137,13 @@ class GML_Translation_Content_Crawler {
 				try {
 					$post = get_post( $post_id );
 					if ( $post instanceof WP_Post && $post->post_status === 'publish' ) {
-						$html = $this->fetch_rendered_html( $post );
+						GML_Manual_Publish::capture_resource( GML_Resource_Identity::for_post( $post ) );
+                        $html = $this->fetch_rendered_html( $post );
 						if ( empty( $html ) ) $html = $this->build_post_html( $post );
 						if ( $html !== '' ) {
 							if ( ! static::renew_lock( $lock_token ) ) return;
 							$parsed = $parser->parse( $html );
+                            $parsed['resource'] = GML_Resource_Identity::for_post( $post_id );
 							foreach ( $targets as $target ) {
 								if ( ! static::renew_lock( $lock_token ) ) return;
 								$translator->discover( $parsed, $target );
@@ -328,7 +331,8 @@ class GML_Translation_Content_Crawler {
 			if ( ! static::renew_lock( $lock_token ) ) return;
 			$processed++;
 			try {
-				$html = $this->fetch_rendered_html( $post );
+				GML_Manual_Publish::capture_resource( GML_Resource_Identity::for_post( $post ) );
+                        $html = $this->fetch_rendered_html( $post );
 				if ( empty( $html ) ) {
 					$html = $this->build_post_html( $post );
 				}
@@ -407,6 +411,21 @@ class GML_Translation_Content_Crawler {
 		return $body;
 	}
 
+    /** Share the same taxonomy boundary at relationship save and local field extraction.
+     * Displayed text still reaches the normal HTML parser, even if its spelling matches a flag.
+     */
+    public static function internal_product_flag( $type, $taxonomy ) {
+        if ( $type !== 'product' || ! in_array( $taxonomy, [ 'product_type', 'product_visibility' ], true ) ) return false;
+        $tax = get_taxonomy( $taxonomy );
+        return $tax && ! $tax->public && ! $tax->publicly_queryable;
+    }
+
+    /** Existing local field extraction only; never fetch a URL or register work. */
+    public static function protection_nodes( WP_Post $post ) {
+        $reader = new self( false );
+        return ( new GML_HTML_Parser() )->parse( $reader->build_post_html( $post ) )['nodes'];
+    }
+
 	protected function build_post_html( $post ) {
 		$parts = [];
 		if ( ! empty( $post->post_title ) ) {
@@ -451,6 +470,7 @@ class GML_Translation_Content_Crawler {
 		}
 
 		foreach ( get_object_taxonomies( $post->post_type ) as $taxonomy ) {
+			if ( self::internal_product_flag( $post->post_type, $taxonomy ) ) continue;
 			$terms = get_the_terms( $post->ID, $taxonomy );
 			if ( ! $terms || is_wp_error( $terms ) ) {
 				continue;

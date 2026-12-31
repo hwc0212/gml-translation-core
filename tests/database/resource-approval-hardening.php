@@ -121,6 +121,19 @@ $protected_auto = $protected_records[0];
 $protected_auto['status'] = 'auto';
 $protected_auto['translated_text'] = 'Automatic result must not replace manual work';
 $protected_result = GML_Translation_Memory::upsert_batch( [ $protected_auto ], true );
+// The single-row compatibility writer must respect the same protection in
+// both request-local lookup modes, even after the dictionary has been warmed.
+$reader = new GML_Translator();
+$manual_hash = $protected_auto['source_hash'];
+$manual_text = $protected_records[0]['translated_text'];
+gml_db_assert( $reader->get_dictionary( 'qa' )[ $manual_hash ] === $manual_text, 'warm dictionary reads manual translation' );
+gml_db_assert(
+    $reader->save_to_index( $manual_hash, $protected_auto['source_text'], $protected_auto['translated_text'], 'en', 'qa', $protected_auto['context_type'], 'auto' ),
+    'protected skip remains a successful compatibility operation'
+);
+$inline = $reader->translate( [ 'nodes' => [ $protected_nodes[0] ], 'resource' => $protected_resource ], 'qa' );
+gml_db_assert( $inline['replacements'][ $protected_auto['source_text'] ] === $manual_text, 'a skipped value cannot leak into same-request rendering' );
+gml_db_assert( $reader->get_dictionary( 'qa' )[ $manual_hash ] === $manual_text, 'full dictionary still reads manual translation after a skipped save' );
 $protected_after = GML_Resource_Approval::get_status( $protected_resource, 'qa' );
 $protected_row = $wpdb->get_row( $wpdb->prepare(
     "SELECT translated_text,status FROM {$wpdb->prefix}gml_index WHERE source_hash=%s AND source_lang='en' AND target_lang='qa'",

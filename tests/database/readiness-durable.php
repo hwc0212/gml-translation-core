@@ -303,6 +303,51 @@ gml_db_assert( GML_Atomic_Option_Lock::release( GML_Resource_Readiness::REBUILD_
 gml_phase2b1_drain( 'lock' );
 gml_db_assert( gml_phase2b1_status_count( 'lock', 'complete' ) === 600, 'work converges after the valid owner releases the lease' );
 
+// An upstream-stale inventory must not consume the whole readiness batch.
+$liveness_hash = md5( 'phase2b1 liveness' );
+gml_phase2b1_insert_translation( $liveness_hash );
+gml_phase2b1_insert_fanout( 'upstream-blocked', 500, [ $liveness_hash ] );
+gml_phase2b1_insert_fanout( 'current-after-blocked', 1, [ $liveness_hash ] );
+$wpdb->query( "UPDATE $manifest_table SET discovery_state='stale' WHERE resource_key LIKE 'post:page:phase2b1-upstream-blocked-%'" );
+GML_Resource_Readiness::translation_changed( $liveness_hash, 'qa' );
+wp_clear_scheduled_hook( GML_Resource_Readiness::REBUILD_HOOK, [ 'drain' ] );
+gml_db_assert( GML_Resource_Readiness::run_rebuild_batch() === 1 && gml_phase2b1_status_count( 'current-after-blocked', 'complete' ) === 1, '500 upstream-stale inventories cannot starve a later current resource' );
+gml_db_assert( gml_phase2b1_status_count( 'upstream-blocked', 'stale' ) === 500, 'readiness does not force upstream-stale inventories ready' );
+wp_clear_scheduled_hook( GML_Resource_Readiness::REBUILD_HOOK, [ 'drain' ] );
+gml_db_assert( GML_Resource_Readiness::run_rebuild_batch() === 0 && ! wp_next_scheduled( GML_Resource_Readiness::REBUILD_HOOK, [ 'drain' ] ), 'only upstream-blocked work does not create a short polling loop' );
+
+// A consumed wakeup with only unexpired claims still needs a lease-expiry drain.
+gml_phase2b1_insert_fanout( 'unexpired-claim', 1, [ $liveness_hash ] );
+$wpdb->query( $wpdb->prepare( "UPDATE $readiness_table r INNER JOIN $manifest_table m ON m.id=r.resource_id SET r.status='rebuilding',r.calculated_at=%s WHERE m.resource_key LIKE 'post:page:phase2b1-unexpired-claim-%%'", current_time( 'mysql' ) ) );
+wp_clear_scheduled_hook( GML_Resource_Readiness::REBUILD_HOOK, [ 'drain' ] );
+gml_db_assert( GML_Resource_Readiness::run_rebuild_batch() === 0, 'unexpired claims are not double-owned' );
+$retry = wp_next_scheduled( GML_Resource_Readiness::REBUILD_HOOK, [ 'drain' ] );
+gml_db_assert( $retry >= time() + GML_Resource_Readiness::CLAIM_TTL - 3 && $retry <= time() + GML_Resource_Readiness::CLAIM_TTL + 2, 'unexpired claim registers its bounded lease-expiry retry' );
+GML_Resource_Readiness::schedule_rebuild();
+$earlier = wp_next_scheduled( GML_Resource_Readiness::REBUILD_HOOK, [ 'drain' ] );
+gml_db_assert( $earlier <= time() + 5 && $earlier < $retry, 'new work advances an old lease retry without delaying due work' );
+$wpdb->query( $wpdb->prepare( "UPDATE $readiness_table r INNER JOIN $manifest_table m ON m.id=r.resource_id SET r.calculated_at=%s WHERE m.resource_key LIKE 'post:page:phase2b1-unexpired-claim-%%'", date( 'Y-m-d H:i:s', current_time( 'timestamp' ) - GML_Resource_Readiness::CLAIM_TTL - 2 ) ) );
+gml_db_assert( GML_Resource_Readiness::run_rebuild_batch() === 1 && gml_phase2b1_status_count( 'unexpired-claim', 'complete' ) === 1, 'expired claim converges without any translation request' );
+
+// Failure of the pending-work diagnostic falls back to existing recovery.
+$pending_method = new ReflectionMethod( 'GML_Resource_Readiness', 'schedule_pending_rebuild' );
+$pending_method->setAccessible( true );
+foreach ( [ 'read_failure', 'invalid_timestamp' ] as $fault ) {
+    wp_clear_scheduled_hook( GML_Resource_Readiness::REBUILD_HOOK, [ 'drain' ] );
+    $fault_filter = static function( $sql ) use ( $fault ) {
+        if ( strpos( $sql, 'MIN(r.calculated_at)' ) !== false && strpos( $sql, 'UNION ALL' ) !== false ) {
+            return $fault === 'read_failure' ? 'GML_TEST_DIAGNOSTIC_READ_FAILURE' : "SELECT 'rebuilding' AS status,'not-a-date' AS claimed_at";
+        }
+        return $sql;
+    };
+    $prior_suppress = $wpdb->suppress_errors( true );
+    add_filter( 'query', $fault_filter );
+    $result = $pending_method->invoke( null );
+    remove_filter( 'query', $fault_filter );
+    $wpdb->suppress_errors( $prior_suppress );
+    gml_db_assert( $result === false && ! wp_next_scheduled( GML_Resource_Readiness::REBUILD_HOOK, [ 'drain' ] ) && wp_next_scheduled( GML_Resource_Readiness::REBUILD_HOOK, [ 'recovery' ] ), 'diagnostic ' . $fault . ' preserves hourly recovery without short polling' );
+}
+
 gml_db_assert( $mark_100_queries <= 12, 'marking 100 affected resources uses bounded query count' );
 gml_db_assert( $mark_1500_queries <= 12, 'marking 1,500 affected resources uses bounded query count' );
 gml_db_assert( $rebuild_500_queries <= 25, 'rebuilding 500 resource-language rows avoids per-resource queries' );
