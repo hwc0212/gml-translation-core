@@ -32,7 +32,7 @@ final class GML_Manual_Resource_Publish {
         return true;
     }
     public static function validate( array $s ) {
-        if ( ( $s['mode'] ?? '' ) !== 'resources' || ! is_string( $s['id'] ?? null ) || $s['id'] === '' || ! self::hashes_valid( $s['hashes'] ?? null )
+        if ( ( $s['mode'] ?? '' ) !== 'resources' || ! is_string( $s['id'] ?? null ) || $s['id'] === '' || ! self::hashes_valid( $s['hashes'] ?? null ) || ! GML_Manual_Holds::valid( $s )
             || ! is_array( $s['entries'] ?? null ) || ! $s['entries'] || count( $s['entries'] ) > GML_Manual_Publish::MAX_RESOURCES
             || ( isset( $s['scope_fault'] ) && $s['scope_fault'] !== 'identity_limit' )
             || ! is_string( $s['source_lang'] ?? null ) || ! is_array( $s['languages'] ?? null ) || ! $s['languages'] || count( $s['languages'] ) > 12 ) return self::error( 'state', 'Invalid resource protection. Protection was not removed.' );
@@ -142,7 +142,15 @@ final class GML_Manual_Resource_Publish {
         return self::snapshot( $state, false, true );
     }
     public static function review( array $s ) { return self::snapshot( $s ); }
-    private static function snapshot( array $s, $locking = false, $initial = false, $inspection_page = 0 ) {
+    public static function handoff_storage_ready() {
+        global $wpdb;
+        return self::storage_ready( [ $wpdb->prefix . 'gml_index', $wpdb->prefix . 'gml_queue', GML_Resource_Manifest_Store::readiness_table(),
+            GML_Resource_Manifest_Store::manifest_table(), GML_Resource_Manifest_Store::relation_table() ] );
+    }
+    public static function handoff_snapshot( array $s, $locking ) {
+        return self::snapshot( $s, $locking, false, 0, true );
+    }
+    private static function snapshot( array $s, $locking = false, $initial = false, $inspection_page = 0, $handoff = false ) {
         global $wpdb;
         $config = self::config( $locking ); if ( is_wp_error( $config ) ) return $config;
         if ( ! $initial && ( $s['source_lang'] !== $config['source'] || $s['languages'] !== $config['languages'] ) ) return self::error( 'configuration', 'Language configuration changed. Protection remains active; restore the reviewed configuration.' );
@@ -201,7 +209,7 @@ final class GML_Manual_Resource_Publish {
                 foreach ( $unresolved as $h ) {
                     $exists = $wpdb->get_var( $wpdb->prepare( "SELECT s.resource_id FROM $rel s FORCE INDEX (source_hash) STRAIGHT_JOIN $m m ON m.id=s.resource_id AND m.manifest_generation=s.manifest_generation WHERE s.source_hash=%s AND m.discovery_state NOT IN ('excluded','permanent_redirect') LIMIT 1 FOR UPDATE", $h ) );
                     if ( $wpdb->last_error !== '' ) return self::error( 'read', 'Live source references could not be read.' );
-                    if ( $exists !== null ) { $live[] = $h; break; }
+                    if ( $exists !== null ) { $live[] = $h; if ( ! $handoff ) break; }
                 }
             } elseif ( $unresolved ) {
                 $slots = implode( ',', array_fill( 0, count( $unresolved ), '%s' ) );
@@ -516,7 +524,7 @@ final class GML_Manual_Resource_Publish {
     private static function active() {
         $stored = GML_Manual_Publish::state();
         if ( is_wp_error( $stored ) ) return $stored;
-        return array_filter( GML_Manual_Publish::batches( $stored ), static function( $s ) { return $s['version'] === 2; } );
+        return array_filter( GML_Manual_Publish::active_batches( $stored ), static function( $s ) { return $s['version'] === 2; } );
     }
     public static function post_data( $data, $postarr, $raw = [], $update = false ) {
         $all = self::active(); if ( is_wp_error( $all ) ) self::abort_source( $all ); if ( ! $all || empty( $postarr['ID'] ) ) return $data;

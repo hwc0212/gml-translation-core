@@ -23,6 +23,7 @@ require_once __DIR__ . '/class-manual-publish.php';
 abstract class GML_Translation_Queue_Processor {
 
     private $manual_publish_hashes = [];
+    private $manual_source = '';
 
     const TEXT_DOMAIN = 'gml-translate';
     const CRON_HOOK = 'gml_process_queue';
@@ -151,7 +152,7 @@ abstract class GML_Translation_Queue_Processor {
         if (!$this->slice_manual && GML_Manual_Translation::pending_id()) return 'manual_preemption';
         if ($this->slice_language !== '' && !in_array($this->slice_language,GML_Translation_Queue_Scope::enabled_languages(),true)) return 'language_disabled';
         if ($this->slice_scope !== '' && !hash_equals($this->slice_scope,$this->scope_fingerprint())) return 'scope_changed';
-        if ( $this->manual_publish_hashes && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) return 'manual_publish_protected';
+        if ( $this->manual_publish_hashes && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes, null, $this->manual_source, $this->slice_language ) ) return 'manual_publish_protected';
         return '';
     }
 
@@ -302,7 +303,7 @@ abstract class GML_Translation_Queue_Processor {
                         ? 'source_conflict' : 'manual_state_unavailable';
                     return;
                 }
-                if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ] ) ) {
+                if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ], null, $snapshot['queue']['source_lang'], $snapshot['queue']['target_lang'] ) ) {
                     // A legacy/racing explicit job must not wait on protection that it
                     // prevents the administrator from finishing. Keep its queue row intact.
                     GML_Manual_Translation::transition( $job, 'failed', [ 'error' => 'manual_publish_protected' ] );
@@ -491,8 +492,9 @@ abstract class GML_Translation_Queue_Processor {
                 return;
             }
 
+            $this->manual_source = $first->source_lang;
             $this->manual_publish_hashes = array_map( static function( $item ) { return $item->source_hash; }, $items );
-            if ( GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) {
+            if ( GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes, null, $this->manual_source, $this->slice_language ) ) {
                 $this->release_processing_items( $wpdb, $queue_table, $ids );
                 $this->slice['exit_reason'] = 'manual_publish_protected';
                 return;
@@ -840,9 +842,9 @@ abstract class GML_Translation_Queue_Processor {
         $table    = $wpdb->prefix . 'gml_queue';
         $days_old = max( 1, min( 365, (int) $days_old ) );
         return (int) $wpdb->query( $wpdb->prepare(
-            "DELETE FROM $table WHERE status = 'completed' AND processed_at < DATE_SUB(NOW(), INTERVAL %d DAY)",
+            "DELETE q FROM $table q WHERE q.status = 'completed' AND q.processed_at < DATE_SUB(NOW(), INTERVAL %d DAY)",
             $days_old
-        ) );
+        ) . GML_Manual_Holds::maintenance_sql() );
     }
 
     public static function retry_failed( $lang = '', $limit = null, &$snapshot = null ) {
@@ -1152,7 +1154,7 @@ abstract class GML_Translation_Queue_Processor {
             "UPDATE $queue q INNER JOIN $index i
              ON i.source_hash=q.source_hash AND i.source_lang=q.source_lang AND i.target_lang=q.target_lang
              SET q.status='completed', q.error_message=NULL, q.processed_at=NOW()
-             WHERE q.status='failed' AND $where AND i.status IN ('auto','manual')"
+             WHERE q.status='failed' AND $where AND i.status IN ('auto','manual')" . GML_Manual_Holds::maintenance_sql()
         );
         if ( $updated ) static::clear_readiness_cache();
         return $updated;

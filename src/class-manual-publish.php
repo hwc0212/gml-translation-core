@@ -2,6 +2,7 @@
 /** Bounded independent preparations; existing queue, lease and TM mutation contract. */
 if ( ! defined( 'ABSPATH' ) ) exit;
 require_once __DIR__ . '/class-manual-resource-publish.php';
+require_once __DIR__ . '/class-manual-holds.php';
 
 final class GML_Manual_Publish {
     const OPTION = 'gml_manual_publish_guard';
@@ -73,10 +74,16 @@ final class GML_Manual_Publish {
         return $stored['version'] === 3 ? $stored['batches'] : [ $stored['id'] => $stored ];
     }
 
+    /** Held batches reserve their real scope for a lossless rollback but do not protect the whole page. */
+    public static function active_batches( $stored ) {
+        return array_filter( self::batches( $stored ), static function( $batch ) { return ! isset( $batch['independent'] ); } );
+    }
+
     public static function select( $stored, $id ) {
         if ( is_wp_error( $stored ) ) return $stored;
-        if ( $id === '' && ( $stored['version'] ?? 0 ) !== 3 ) return $stored;
-        $all = self::batches( $stored );
+        if ( $id === '' && ( $stored['version'] ?? 0 ) !== 3 && ! isset( $stored['independent'] ) ) return $stored;
+        $all = self::active_batches( $stored );
+        if ( $id === '' && ! $all ) return null;
         if ( is_string( $id ) && isset( $all[$id] ) ) return $all[$id];
         return new WP_Error( 'gml_manual_selection', 'Select an active batch. Reload the batch list if it has changed.' );
     }
@@ -149,6 +156,7 @@ final class GML_Manual_Publish {
             foreach ( $state['batches'] as $one ) $sql .= self::exclusion_sql( $alias, $one );
             return $sql;
         }
+        if ( isset( $state['independent'] ) ) return GML_Manual_Holds::exclude( $state['independent'], $alias );
         if ( ( $state['version'] ?? 0 ) === 2 ) return GML_Manual_Resource_Publish::exclusion_sql( $state, $alias );
         $alias = preg_match( '/^[a-z][a-z0-9_]*$/D', $alias ) ? $alias : 'q';
         $hashes = self::protected_hashes( $state ); $objects = implode( ',', array_map( 'absint', $state['objects'] ) );
@@ -157,20 +165,22 @@ final class GML_Manual_Publish {
             . " AND NOT EXISTS (SELECT 1 FROM $s gml_mp_s INNER JOIN $m gml_mp_m ON gml_mp_m.id=gml_mp_s.resource_id AND gml_mp_m.manifest_generation=gml_mp_s.manifest_generation
                 WHERE gml_mp_s.source_hash=$alias.source_hash AND gml_mp_m.resource_type IN ('post','role') AND gml_mp_m.object_id IN ($objects)" . self::baseline_sql( $state, 'gml_mp_s' ) . ')';
     }
-    public static function blocked_hashes( array $hashes, $subject = null ) {
+    public static function blocked_hashes( array $hashes, $subject = null, $from = '', $to = '' ) {
         $hashes = array_values( array_unique( $hashes ) ); if ( ! $hashes ) return [];
         $captured = GML_Manual_Resource_Publish::request_blocked( $hashes, $subject );
         $available = array_values( array_diff( $hashes, $captured ) );
         if ( ! $available ) return $captured;
-        $active_blocked = self::blocked_current_hashes( $available, $subject );
+        $active_blocked = self::blocked_current_hashes( $available, $subject, $from, $to );
         return array_values( array_unique( array_merge( $captured, $active_blocked ) ) );
     }
-    private static function blocked_current_hashes( array $hashes, $subject = null ) {
+    private static function blocked_current_hashes( array $hashes, $subject, $from, $to ) {
         $state = self::state(); if ( is_wp_error( $state ) || ( $state && isset( $state['scope_fault'] ) ) ) return $hashes;
         $blocked = [];
         foreach ( self::batches( $state ) as $one ) {
             if ( isset( $one['scope_fault'] ) ) return $hashes;
-            $blocked = array_merge( $blocked, self::blocked_one( $one, $hashes, $subject ) );
+            $hits = isset( $one['independent'] ) ? GML_Manual_Holds::blocked( $one['independent'], $hashes, $from, $to )
+                : self::blocked_one( $one, $hashes, $subject );
+            $blocked = array_merge( $blocked, $hits );
         }
         return array_values( array_unique( $blocked ) );
     }
@@ -197,7 +207,7 @@ final class GML_Manual_Publish {
     /** Remember observed identities even if a later render removes them. M -> option lock order matches publication writes. */
     public static function observe_resource( $subject, array $hashes, $retain_current = false ) {
         $state = self::state(); if ( is_wp_error( $state ) ) return $state;
-        foreach ( self::batches( $state ) as $one ) {
+        foreach ( self::active_batches( $state ) as $one ) {
             $result = self::observe_one( $one, $subject, $hashes, $retain_current );
             if ( is_wp_error( $result ) ) return $result;
         }

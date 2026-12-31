@@ -30,6 +30,8 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
 	const MAX_OUTPUT_BYTES  = 60000;
 
     private $manual_publish_hashes = [];
+    private $manual_source = '';
+    private $manual_target = '';
     private $engine;
     private $api_key;
     private $credential_error;
@@ -114,7 +116,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
 			return [ 'ok' => false, 'text' => '', 'error' => $this->last_error ];
 		}
 
-        if ( $this->manual_publish_hashes && class_exists( 'GML_Manual_Publish' ) && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes ) ) throw new GML_Translation_Worker_Yield( 'manual_publish_protected' );
+        if ( $this->manual_publish_hashes && class_exists( 'GML_Manual_Publish' ) && GML_Manual_Publish::blocked_hashes( $this->manual_publish_hashes, null, $this->manual_source, $this->manual_target ) ) throw new GML_Translation_Worker_Yield( 'manual_publish_protected' );
         GML_Translation_Budget::reserve_worker_request(strlen($system)+strlen($prompt), (int)($request['max_tokens']??4096));
         try {
             $response = $this->call_api(
@@ -210,7 +212,7 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
         }
         $texts       = array_values( array_map( 'strval', $texts ) );
         $protected_hashes = array_map( 'md5', $texts );
-        if ( class_exists( 'GML_Manual_Publish' ) && GML_Manual_Publish::blocked_hashes( $protected_hashes ) ) throw new GML_Translation_Worker_Yield( 'manual_publish_protected' );
+        if ( class_exists( 'GML_Manual_Publish' ) && GML_Manual_Publish::blocked_hashes( $protected_hashes, null, $source_lang, $target_lang ) ) throw new GML_Translation_Worker_Yield( 'manual_publish_protected' );
         $unique      = [];
         $unique_map  = [];
         $positions   = [];
@@ -226,6 +228,8 @@ class GML_Translation_AI_Client implements GML_Translation_AI_Provider_Interface
         if ( strlen( implode( "\n", $unique ) ) > self::MAX_PROMPT_BYTES - 256 ) {
             $this->translation_failure( 'request_too_large', 'Translation source exceeds the request safety limit.' );
         }
+        $this->manual_source = $source_lang;
+        $this->manual_target = $target_lang;
         $this->manual_publish_hashes = $protected_hashes;
         $this->request_metrics = [];
         $this->recovery_started = false;

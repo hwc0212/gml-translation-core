@@ -134,7 +134,7 @@ class GML_Translation_Translator {
         // Legacy queues lack a unique key. Never wait on a competing page request.
         if ( (int) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) !== 1 ) return false;
         try {
-            $blocked = GML_Manual_Publish::blocked_hashes( array_keys( $uncached ), $this->enqueue_subject );
+            $blocked = GML_Manual_Publish::blocked_hashes( array_keys( $uncached ), $this->enqueue_subject, $source_lang, $target_lang );
             $uncached = array_diff_key( $uncached, array_fill_keys( $blocked, true ) );
             if ( ! $uncached ) return 0;
             $queue_table    = $wpdb->prefix . 'gml_queue';

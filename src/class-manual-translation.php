@@ -143,7 +143,7 @@ final class GML_Manual_Translation {
             $snapshot=self::snapshot($id);
             if(!$snapshot || !GML_Translation_Queue_Scope::matches_source( $snapshot['queue'] )
                 || !hash_equals(self::token($snapshot),(string)$expected)) return new WP_Error('source_conflict','The source or translation changed. Refresh and review it again.');
-            if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ] ) ) return new WP_Error( 'manual_publish_protected', 'This source is protected for manual publishing. No AI request was created.' );
+            if ( GML_Manual_Publish::blocked_hashes( [ $snapshot['queue']['source_hash'] ], null, $snapshot['queue']['source_lang'], $snapshot['queue']['target_lang'] ) ) return new WP_Error( 'manual_publish_protected', 'This source is protected for manual publishing. No AI request was created.' );
             if(($previous['requested_at']??0)>time()-30) return new WP_Error('rate_limited','Wait 30 seconds before another explicit request.');
             if(!in_array($snapshot['queue']['target_lang'],GML_Language_Utils::enabled_local_target_codes(),true)) return new WP_Error('language_disabled','This local language is disabled.');
             global $wpdb;
@@ -389,6 +389,7 @@ final class GML_Manual_Translation {
                 AND ( LOCATE('[candidate_ready]',COALESCE(q.error_message,''))<>1 OR NOT EXISTS (
                     SELECT 1 FROM {$wpdb->options} o WHERE o.option_name=CONCAT('gml_translation_candidate_',q.id)
                 ) )",
-            $item->source_hash,$item->source_lang,$item->target_lang,$item->context_type,$item->source_text));
+            $item->source_hash,$item->source_lang,$item->target_lang,$item->context_type,$item->source_text)
+            . (class_exists('GML_Manual_Holds') ? GML_Manual_Holds::maintenance_sql() : ''));
     }
 }

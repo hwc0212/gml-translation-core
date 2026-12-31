@@ -131,6 +131,9 @@ class GML_Translation_Controls {
                     if ( ! GML_Manual_Translation::transition( $job, 'failed', [ 'error'=>'manual_expired' ] ) ) return $failed;
                 }
                 $ids = $fresh['unfinished'];
+                if ( class_exists( 'GML_Manual_Holds' ) ) {
+                    foreach ( $ids as $id ) if ( GML_Manual_Holds::frozen( $id ) ) return $changed;
+                }
                 // Preserve the original attempts, prior diagnostic, translations and terminal rows.
                 if ( $ids && count( $ids ) !== $wpdb->query(
                     "UPDATE $table SET status='failed', error_message=COALESCE(NULLIF(error_message,''),'[sample_released] Retry cancelled by administrator.')
